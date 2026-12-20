@@ -35,3 +35,24 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Map
+
+- `src/main.rs`: the command line. It must never exit with 0 without having checked something.
+- `tests/cli.rs`: runs the built binary.
+- `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
+
+## Next
+
+In this order:
+
+1. Read a tree's Rust files and list the strings given to text builders, with `syn`. No files, or a file that can't be
+   parsed, is exit code 2. Share the reader with rune-a11y-lint once both have one; don't design it ahead.
+2. `untranslated-text`: a literal with a letter in it, given to a builder a person reads or hears. Not a key, an
+   identifier or a test. A site that is right on purpose carries `// i18n-ok(<rule>): <why>`.
+3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes.
+4. The catalogs: placeholders that differ between languages, missing keys, unused keys. Rune's codegen already rejects
+   invalid ICU messages and falls back to the source language for a missing key: don't check the first again.
+5. Method names as configuration, with Rune's as the default, and `--base REV`: only what a change adds.
+6. A scoreboard against the `en-XA` language on a real app: text that stays unaccented there should be a finding here.
+7. `i18nLint()` in mek, then releases.
