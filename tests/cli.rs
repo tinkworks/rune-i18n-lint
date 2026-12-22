@@ -43,7 +43,7 @@ fn checking_nothing_is_not_a_pass() {
 
 #[test]
 fn lists_each_text_builder_string_once_in_order() {
-    let out = run(&["tests/fixtures/app"]);
+    let out = run(&["tests/fixtures/app", "--strings"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
@@ -93,7 +93,7 @@ fn a_macro_that_is_not_read_is_named() {
     let dir = empty_dir("macros");
     std::fs::write(dir.join("a.rs"), "use rune::{El, text};\n\n\nfn v() -> El { text(\"A\") }\n").expect("write");
     std::fs::write(dir.join("b.rs"), "use rune::{El, text};\nfn v() -> El { text(\"B\") }\nviews! { a => text(\"C\") }\n").expect("write");
-    let out = run(&[dir.to_str().expect("a UTF-8 path")]);
+    let out = run(&[dir.to_str().expect("a UTF-8 path"), "--strings"]);
     assert_eq!(out.status.code(), Some(0));
     let root = dir.display();
     assert_eq!(stdout(&out), format!("{root}/a.rs:4:21: text: \"A\"\n{root}/b.rs:2:21: text: \"B\"\n"));
@@ -131,4 +131,52 @@ fn text_only_in_tests_is_no_answer() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
     assert!(stderr(&out).contains("no text builder outside tests in 1 files"), "{}", stderr(&out));
+}
+
+#[test]
+fn text_written_in_the_code_is_a_finding_with_its_rule_and_place() {
+    let out = run(&["tests/fixtures/untranslated_text_fails"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let at = "tests/fixtures/untranslated_text_fails/src/lib.rs";
+    let written = "is written in the code, not taken from a catalog";
+    let expected = [
+        format!("{at}:8:21: untranslated-text: \"Inbox\" given to text() {written}"),
+        format!("{at}:8:35: untranslated-text: \"Messages show here\" given to .help() {written}"),
+        format!("{at}:9:28: untranslated-text: \"Search\" given to .label() {written}"),
+        format!("{at}:9:50: untranslated-text: \"Search mail\" given to .placeholder() {written}"),
+        format!("{at}:9:86: untranslated-text: \"Finds any message\" given to .description() {written}"),
+        format!("{at}:11:33: untranslated-text: \"Close\" given to text() {written}"),
+        format!("{at}:11:50: untranslated-text: \"Open\" given to text() {written}"),
+        format!("{at}:12:29: untranslated-text: \"{{}} unread\" in format!, given to text(), {written}"),
+        format!("{at}:14:21: untranslated-text: \"Сохранить\" given to text() {written}"),
+        format!("{at}:14:40: untranslated-text: \"保存\" given to .label() {written}"),
+        format!("{at}:16:21: untranslated-text: `i18n-ok(untranslated-text)` needs a reason: `// i18n-ok(untranslated-text): why`"),
+        format!("{at}:17:9: i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it"),
+        format!("{at}:19:21: untranslated-text: \"Saved\" given to text() {written}"),
+        format!("{at}:19:31: i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text"),
+    ];
+    assert_eq!(stdout(&out), expected.map(|l| l + "\n").concat());
+    assert!(stderr(&out).contains("14 findings, 0 silenced, among 13 string literals"), "{}", stderr(&out));
+}
+
+/// Keys, identifiers, text without a letter, a silenced site and test code pass; what isn't followed is counted.
+#[test]
+fn what_is_not_untranslated_text_passes_and_is_counted() {
+    let out = run(&["tests/fixtures/untranslated_text_passes"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        concat!(
+            "0 findings, 1 silenced, among 10 string literals from 9 text builder calls in 1 files\n",
+            "not checked: 2 catalog keys, 0 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
+            "not read: 1 literals given to code that isn't followed, 5 arguments (5 of them in part), 0 macros\n",
+        )
+    );
+    let listed = run(&["tests/fixtures/untranslated_text_passes", "--not-read"]);
+    assert!(
+        stdout(&listed).contains("tests/fixtures/untranslated_text_passes/src/lib.rs:19:25: text: \"inbox.empty\": given to `tr!`\n"),
+        "{}",
+        stdout(&listed)
+    );
 }

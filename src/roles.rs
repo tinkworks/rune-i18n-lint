@@ -1,0 +1,292 @@
+//! What each string literal in an argument of a text builder is: the text, a catalog key, something that decides, or
+//! something given to code that isn't followed. The reader gives an argument's place; this parses its source again.
+
+use proc_macro2::{TokenStream, TokenTree};
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{Block, Expr, Lit, Stmt, Token};
+
+/// What a string literal is to the text it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The text a person reads, or a part of it. `template` when it is the first argument of `format!`, whose `{name}`
+    /// isn't text.
+    Text { template: bool },
+    /// A message's name in the catalog: `Key::named(KEYS, "save")`.
+    Key,
+    /// It decides which text: a pattern, a condition.
+    Decides,
+    /// Given to code that isn't followed, so what it becomes isn't known: `tr!("save")`, `names.get("save")`.
+    NotFollowed(String),
+}
+
+impl Role {
+    pub(crate) fn not_followed(why: impl Into<String>) -> Role {
+        Role::NotFollowed(why.into())
+    }
+}
+
+/// Calls that give back what they are called on.
+const KEEP_RECEIVER: &[&str] = &["clone", "into", "into_owned", "to_owned", "to_string"];
+/// Calls whose result may be their argument: `name.unwrap_or("stage")`. What they are called on is read too.
+const KEEP_ARGUMENT: &[&str] = &["unwrap_or"];
+/// Functions that give back their only argument.
+const KEEP: &[&[&str]] = &[&["String", "from"], &["Cow", "from"], &["Cow", "Borrowed"]];
+/// Rune-i18n's way to name a message: its second argument is the key (`Key::named(KEYS, "save")`).
+const NAMED: &[&[&str]] = &[&["Key", "named"], &["PluralKey", "named"]];
+/// Macros whose first argument is a template and whose others are put into it.
+const FORMAT: &[&str] = &["format", "format_args"];
+/// Macros that join their arguments.
+const CONCAT: &[&str] = &["concat"];
+
+/// The role of every string literal in `source`, an argument as written, by its first byte in `source`. `None` when it
+/// doesn't parse as an expression.
+pub(crate) fn of(source: &str) -> Option<Vec<(usize, Role)>> {
+    let e: Expr = syn::parse_str(source).ok()?;
+    let mut roles = Roles(Vec::new());
+    roles.value(&e);
+    Some(roles.0)
+}
+
+struct Roles(Vec<(usize, Role)>);
+
+impl Roles {
+    /// `e` is the text, or a part of it.
+    fn value(&mut self, e: &Expr) {
+        match e {
+            Expr::Lit(l) => {
+                if let Lit::Str(s) = &l.lit {
+                    self.0.push((s.span().byte_range().start, Role::Text { template: false }));
+                }
+            }
+            Expr::Paren(p) => self.value(&p.expr),
+            Expr::Group(g) => self.value(&g.expr),
+            Expr::Reference(r) => self.value(&r.expr),
+            Expr::Block(b) => self.block(&b.block),
+            Expr::Unsafe(u) => self.block(&u.block),
+            Expr::If(i) => {
+                self.all(&i.cond, &Role::Decides);
+                self.block(&i.then_branch);
+                if let Some((_, e)) = &i.else_branch {
+                    self.value(e);
+                }
+            }
+            Expr::Match(m) => {
+                self.all(&m.expr, &Role::Decides);
+                for arm in &m.arms {
+                    All { roles: self, role: &Role::Decides }.visit_pat(&arm.pat);
+                    self.value(&arm.body);
+                }
+            }
+            Expr::Binary(b) if matches!(b.op, syn::BinOp::Add(_)) => {
+                self.value(&b.left);
+                self.value(&b.right);
+            }
+            Expr::Binary(_) => self.all(e, &Role::Decides),
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                if KEEP_RECEIVER.contains(&name.as_str()) && m.args.is_empty() {
+                    self.value(&m.receiver);
+                } else if KEEP_ARGUMENT.contains(&name.as_str()) {
+                    self.value(&m.receiver);
+                    m.args.iter().for_each(|a| self.value(a));
+                } else {
+                    let role = Role::not_followed(format!("given to `.{name}()`"));
+                    self.all(&m.receiver, &role);
+                    m.args.iter().for_each(|a| self.all(a, &role));
+                }
+            }
+            Expr::Call(c) => self.call(c),
+            Expr::Macro(m) => self.mac(&m.mac),
+            _ => self.all(e, &Role::not_followed("in code that isn't followed")),
+        }
+    }
+
+    fn call(&mut self, c: &syn::ExprCall) {
+        let path = path(c);
+        let ends = |with: &[&str]| ends_with(&path, with);
+        if NAMED.iter().any(|n| ends(n)) {
+            self.named(c, &Role::not_followed(format!("given to `{}`", path.join("::"))));
+        } else if KEEP.iter().any(|k| ends(k)) && c.args.len() == 1 {
+            c.args.iter().for_each(|a| self.value(a));
+        } else {
+            let name = if path.is_empty() { "a call".to_string() } else { format!("`{}()`", path.join("::")) };
+            let role = Role::not_followed(format!("given to {name}"));
+            self.all(&c.func, &role);
+            c.args.iter().for_each(|a| self.all(a, &role));
+        }
+    }
+
+    fn mac(&mut self, m: &syn::Macro) {
+        let name = m.path.segments.last().map_or_default(|s| s.ident.to_string());
+        let format = FORMAT.contains(&name.as_str());
+        let args = if format || CONCAT.contains(&name.as_str()) {
+            m.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated).ok()
+        } else {
+            None
+        };
+        let Some(args) = args else {
+            self.tokens(m.tokens.clone(), &Role::not_followed(format!("given to `{name}!`")));
+            return;
+        };
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                Expr::Lit(l) if format && i == 0 => {
+                    if let Lit::Str(s) = &l.lit {
+                        self.0.push((s.span().byte_range().start, Role::Text { template: true }));
+                    }
+                }
+                // `format!("{n} items", n = count)`
+                Expr::Assign(a) if format => self.value(&a.right),
+                _ => self.value(a),
+            }
+        }
+    }
+
+    /// `Key::named(KEYS, "save")`: the second argument is a key, the others have `role`.
+    fn named(&mut self, c: &syn::ExprCall, role: &Role) {
+        for (i, a) in c.args.iter().enumerate() {
+            self.all(a, if i == 1 { &Role::Key } else { role });
+        }
+    }
+
+    /// The value of a block is its last expression; a literal in a statement before it isn't followed.
+    fn block(&mut self, b: &Block) {
+        let Some((last, before)) = b.stmts.split_last() else { return };
+        let role = Role::not_followed("in a statement of a block");
+        for s in before {
+            All { roles: self, role: &role }.visit_stmt(s);
+        }
+        match last {
+            Stmt::Expr(e, None) => self.value(e),
+            Stmt::Macro(m) if m.semi_token.is_none() => self.mac(&m.mac),
+            s => All { roles: self, role: &role }.visit_stmt(s),
+        }
+    }
+
+    /// Every literal in `e` has `role`.
+    fn all(&mut self, e: &Expr, role: &Role) {
+        All { roles: self, role }.visit_expr(e);
+    }
+
+    /// Every string literal among `tokens` has `role`.
+    fn tokens(&mut self, tokens: TokenStream, role: &Role) {
+        for t in tokens {
+            match t {
+                TokenTree::Group(g) => self.tokens(g.stream(), role),
+                TokenTree::Literal(l) if syn::parse_str::<syn::LitStr>(&l.to_string()).is_ok() => {
+                    self.0.push((l.span().byte_range().start, role.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The names of the path a call calls: `["Key", "named"]`, or none when it calls something else.
+fn path(c: &syn::ExprCall) -> Vec<String> {
+    match &*c.func {
+        Expr::Path(p) => p.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn ends_with(path: &[String], with: &[&str]) -> bool {
+    path.len() >= with.len() && path[path.len() - with.len()..].iter().zip(with).all(|(a, b)| a == b)
+}
+
+/// Gives every literal it visits one role. A key stays a key: `i18n.text(Key::named(KEYS, "save"))`.
+struct All<'r> {
+    roles: &'r mut Roles,
+    role: &'r Role,
+}
+
+impl<'ast> Visit<'ast> for All<'_> {
+    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
+        self.roles.0.push((s.span().byte_range().start, self.role.clone()));
+    }
+
+    fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+        let path = path(c);
+        if NAMED.iter().any(|n| ends_with(&path, n)) {
+            self.roles.named(c, self.role);
+        } else {
+            visit::visit_expr_call(self, c);
+        }
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.roles.tokens(m.tokens.clone(), self.role);
+        visit::visit_macro(self, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each literal of `source`, which has no `\"` in one, with its role.
+    fn roles(source: &str) -> Vec<(String, Role)> {
+        let found = of(source).expect("it parses");
+        found.into_iter().map(|(at, role)| (source[at + 1..].split('"').next().unwrap_or_default().to_string(), role)).collect()
+    }
+
+    const TEXT: Role = Role::Text { template: false };
+
+    #[test]
+    fn the_value_and_its_branches_are_text() {
+        assert_eq!(roles(r#""Save""#), [("Save".into(), TEXT)]);
+        assert_eq!(roles(r#"if s.on { "On" } else { "Off" }"#), [("On".into(), TEXT), ("Off".into(), TEXT)]);
+        assert_eq!(roles(r#"&("Save".to_string())"#), [("Save".into(), TEXT)]);
+        assert_eq!(
+            roles(r#"{ let x = "Held"; "Shown" }"#),
+            [("Held".into(), Role::not_followed("in a statement of a block")), ("Shown".into(), TEXT)]
+        );
+    }
+
+    #[test]
+    fn a_pattern_and_a_condition_decide() {
+        assert_eq!(
+            roles(r#"match s.k { "a" => "Alpha", _ if s.m == "b" => "Beta", _ => "Other" }"#),
+            [
+                ("a".into(), Role::Decides),
+                ("Alpha".into(), TEXT),
+                ("b".into(), Role::Decides),
+                ("Beta".into(), TEXT),
+                ("Other".into(), TEXT)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_format_template_and_what_it_is_given_are_text() {
+        assert_eq!(
+            roles(r#"format!("{} of {n}", if a { "All" } else { "Some" }, n = "many")"#),
+            [("{} of {n}".into(), Role::Text { template: true }), ("All".into(), TEXT), ("Some".into(), TEXT), ("many".into(), TEXT)]
+        );
+        assert_eq!(roles(r#"concat!("Sa", "ve")"#), [("Sa".into(), TEXT), ("ve".into(), TEXT)]);
+        assert_eq!(roles(r#"String::from("Save") + "d""#), [("Save".into(), TEXT), ("d".into(), TEXT)]);
+        assert_eq!(roles(r#"STAGES.get(i).copied().unwrap_or("stage")"#), [("stage".into(), TEXT)]);
+    }
+
+    #[test]
+    fn a_key_is_what_rune_i18n_names_a_message_with() {
+        assert_eq!(roles(r#"i18n.text(Key::named(KEYS, "inbox.title"))"#), [("inbox.title".into(), Role::Key)]);
+        assert_eq!(roles(r#"i.plural(rune_i18n::PluralKey::named(PLURALS, "items"), n)"#), [("items".into(), Role::Key)]);
+    }
+
+    #[test]
+    fn what_is_given_to_other_code_is_not_followed() {
+        assert_eq!(roles(r#"names.get("save")"#), [("save".into(), Role::not_followed("given to `.get()`"))]);
+        assert_eq!(roles(r#"t("Save")"#), [("Save".into(), Role::not_followed("given to `t()`"))]);
+        assert_eq!(
+            roles(r#"tr!("save", n = "x")"#),
+            [("save".into(), Role::not_followed("given to `tr!`")), ("x".into(), Role::not_followed("given to `tr!`"))]
+        );
+        assert_eq!(roles(r#"|| "Late""#), [("Late".into(), Role::not_followed("in code that isn't followed"))]);
+        assert_eq!(
+            roles(r#"t(&format!("{}", "x"))"#),
+            [("{}".into(), Role::not_followed("given to `t()`")), ("x".into(), Role::not_followed("given to `t()`"))]
+        );
+    }
+}

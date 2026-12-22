@@ -2,19 +2,49 @@
 
 Finds translation mistakes in [Rune](https://github.com/anomalyco/rune) views from their source, without building the app.
 
-**Status:** no rule yet. It lists the string literals given to text builders, the step every rule starts from. The plan
-is in [AGENTS.md](AGENTS.md).
+**Status:** the first rule, `untranslated-text`. The plan is in [AGENTS.md](AGENTS.md).
 
 ## Use
 
 ```bash
-rune-i18n-lint app              # list the string literals given to text builders under app/
-rune-i18n-lint app --not-read   # list the arguments of text builders that aren't only literals
+rune-i18n-lint app              # check every .rs file under app/
+rune-i18n-lint app --strings    # list the string literals given to text builders under app/
+rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
 ```
 
-A line is one literal, in the order of the files' paths and then as written: `src/ui.rs:14:16: label: "Save"`. A literal
-that is an argument of a macro says so: `src/ui.rs:20:23: text: "{} items" in format!`. The text builders are `text`,
-`.label()`, `.help()`, `.placeholder()` and `.description()`. A summary goes to stderr.
+A finding is one line: `src/ui.rs:14:16: untranslated-text: "Save" given to .label() is written in the code, not taken
+from a catalog`. A summary goes to stderr: the findings, what wasn't checked and what wasn't read, each counted.
+
+| Rule | Finds |
+| --- | --- |
+| `untranslated-text` | a string literal with a letter in it, of any script, given to a text builder: `text`, `.label()`, `.help()`, `.placeholder()`, `.description()` |
+
+What `untranslated-text` passes over, each counted in the summary:
+
+- a catalog key: the name given to `rune-i18n`'s `Key::named(KEYS, "inbox.title")` or `PluralKey::named(PLURALS, "items")`,
+  wherever that call stands in the argument, except inside a macro it doesn't read (see below). It is known by that
+  call, not by how the literal looks;
+- a literal that decides which text, and isn't it: a `match` pattern, a comparison;
+- a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
+  (`user_id`, `https://example.com`, `iPhone`);
+- a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
+- a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
+  macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what
+  it was given to;
+- code only compiled for tests.
+
+The text of an argument is its value: the literal itself, each branch of an `if` or a `match`, the last expression of a
+block, the template of `format!` or `format_args!` and what is put into it, the parts of `concat!` and of `+`, and what
+`.to_string()`, `.to_owned()`, `.into()`, `.into_owned()`, `.clone()`, `.unwrap_or()`, `String::from`, `Cow::from` and
+`Cow::Borrowed` give back.
+
+A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the literal's line or in the comment lines right
+above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
+rule that exists, is a finding of its own, named `i18n-ok`.
+
+`--strings` lists one literal a line, in the order of the files' paths and then as written:
+`src/ui.rs:14:16: label: "Save"`. A literal that is an argument of a macro says so:
+`src/ui.rs:20:23: text: "{} items" in format!`.
 
 What happens to a literal:
 
@@ -29,7 +59,9 @@ What happens to a literal:
 | in code only compiled for tests (`#[cfg(test)]`) | not listed; counted |
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
-Rune's by its name and import, and a function of the app named `text` isn't one.
+Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and
+exit codes have the form of rune-a11y-lint's, without a WCAG criterion; rune-a11y-lint doesn't report a silencing
+comment that silences nothing.
 
 These it doesn't see, and doesn't count:
 
@@ -39,19 +71,22 @@ These it doesn't see, and doesn't count:
   of another crate (`Cell::text("OK")`);
 - a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`.
 
-On mek's `app` crate (mek at `eddb23b`, 38 files, 15,865 lines) it lists 118 literals from 173 calls of text builders;
-114 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. That takes 0.26 to 0.28 s over five
-runs: a release build on a 4-vCPU Intel Xeon at 2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's
-checkout.
+On mek's `app` crate (mek at `888e6b4`, 38 files, 15,865 lines) it finds 99 untranslated texts among 118 literals from
+173 calls of text builders; 16 literals have no letter, 3 are given to code it doesn't follow (a closure, and two
+`.join()` separators), 114 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. mek doesn't use
+`rune-i18n`, so it has no keys. Of 50 findings taken evenly (every 99/50th), 49 are text of the interface; 1 is arguably
+wrong: the label of a demo search result that is a change's title (`surfaces/search.rs:126`), content rather than
+interface text. That is 2 %. A run takes 0.27 to 0.34 s over five runs: a release build on a 4-vCPU Intel Xeon at
+2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's checkout.
 
 ## What it will answer
 
 Rune has a translation library, `rune-i18n`: message catalogs, plurals, numbers, dates and lists for each language, and
-a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint will read the views' source and
-the catalogs, so the same mistakes show before anything is built:
+a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint reads the views' source, and
+will read the catalogs, so the same mistakes show before anything is built:
 
 - text a person reads, written in the code instead of a catalog: `text`, `.label()`, `.help()`, `.placeholder()`,
-  `.description()`;
+  `.description()` (built: `untranslated-text`);
 - a sentence glued together from pieces, which another language orders differently;
 - a plural chosen by hand (`if n == 1`);
 - a number, date or list formatted by hand;
@@ -70,7 +105,8 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | Every file it looks at (see above) was read, and the literals were listed (`--not-read`: the arguments) |
+| 0 | Every file it looks at (see above) was read and no rule found anything (`--strings`: the literals were listed, `--not-read`: what isn't read) |
+| 1 | At least one finding |
 | 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file that can't be read or parsed, which it names, or a list that couldn't be written |
 
 ## License

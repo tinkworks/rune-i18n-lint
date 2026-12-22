@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 
+use crate::roles::{self, Role};
+
 /// The builder whose argument is text a person reads.
 const BUILDER: &str = "text";
 /// The methods whose argument is text a person reads or hears.
@@ -18,6 +20,7 @@ pub(crate) struct Literal {
     pub(crate) value: String,
     /// The macro it is an argument of: `format`.
     pub(crate) in_macro: Option<String>,
+    pub(crate) role: Role,
 }
 
 /// An argument of a text builder that isn't only string literals.
@@ -74,12 +77,23 @@ pub(crate) fn list(tree: &Tree) -> Listing {
             }
             listing.calls += 1;
             for arg in args {
+                let found = if let ArgKind::Text(_) = arg.kind { None } else { roles::of(tree.text(&arg.place)) };
                 for s in &arg.strings {
+                    let role = match (&arg.kind, &found) {
+                        (ArgKind::Text(_), _) => Role::Text { template: false },
+                        (_, None) => Role::not_followed("in an argument that doesn't parse alone"),
+                        (_, Some(found)) => {
+                            let at = s.place.bytes.start.checked_sub(arg.place.bytes.start);
+                            let role = found.iter().find(|(start, _)| Some(*start) == at).map(|(_, r)| r.clone());
+                            role.unwrap_or_else(|| Role::not_followed("not found when its argument was read again"))
+                        }
+                    };
                     let literal = Literal {
                         place: s.place.clone(),
                         builder: builder.to_string(),
                         value: s.value.clone(),
                         in_macro: s.in_macro.clone(),
+                        role,
                     };
                     literals.entry(key(&s.place)).or_insert(literal);
                 }
