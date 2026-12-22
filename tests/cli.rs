@@ -87,6 +87,20 @@ fn says_which_arguments_it_did_not_read() {
     );
 }
 
+/// Two files, and a macro whose arguments aren't expressions: it may hold text, so it is named.
+#[test]
+fn a_macro_that_is_not_read_is_named() {
+    let dir = empty_dir("macros");
+    std::fs::write(dir.join("a.rs"), "use rune::{El, text};\n\n\nfn v() -> El { text(\"A\") }\n").expect("write");
+    std::fs::write(dir.join("b.rs"), "use rune::{El, text};\nfn v() -> El { text(\"B\") }\nviews! { a => text(\"C\") }\n").expect("write");
+    let out = run(&[dir.to_str().expect("a UTF-8 path")]);
+    assert_eq!(out.status.code(), Some(0));
+    let root = dir.display();
+    assert_eq!(stdout(&out), format!("{root}/a.rs:4:21: text: \"A\"\n{root}/b.rs:2:21: text: \"B\"\n"));
+    let why = stderr(&out);
+    assert!(why.contains("b.rs:3:1: not read: the arguments of `views!`") && why.contains("1 macros not read"), "{why}");
+}
+
 #[test]
 fn a_file_that_does_not_parse_is_no_answer() {
     let out = run(&["tests/fixtures/broken"]);

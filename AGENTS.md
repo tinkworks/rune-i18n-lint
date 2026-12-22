@@ -41,7 +41,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never
-  here.
+  here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 

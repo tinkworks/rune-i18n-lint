@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rune_a11y_lint::{Arg, ArgKind, Chain, Place, Start, Tree};
+use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 
 /// The builder whose argument is text a person reads.
 const BUILDER: &str = "text";
@@ -67,7 +67,7 @@ pub(crate) fn list(tree: &Tree) -> Listing {
     let mut not_read = BTreeMap::new();
     let mut listing = Listing::default();
     for chain in &tree.chains {
-        for (builder, args) in text_calls(chain) {
+        for (builder, args) in text_calls(tree, chain) {
             if chain.test {
                 listing.in_tests += args.iter().map(|a| a.strings.len()).sum::<usize>();
                 continue;
@@ -98,14 +98,30 @@ pub(crate) fn list(tree: &Tree) -> Listing {
     listing
 }
 
-/// The calls of `chain` that are text builders, each with its arguments.
-fn text_calls(chain: &Chain) -> impl Iterator<Item = (&str, &[Arg])> {
+/// The calls of `chain` that are text builders, each with the arguments that may be text.
+fn text_calls<'t>(tree: &Tree, chain: &'t Chain) -> impl Iterator<Item = (&'t str, &'t [Arg])> {
     let start = match &chain.start {
         Start::Builder { name, args } if name == BUILDER => Some((name.as_str(), args.as_slice())),
+        // The reader knows a method by its name alone. When the app has a method `label` that returns an element, a chain
+        // on something out of sight begins with that call: `Button::new("id").label("Save")`.
+        Start::Function { name, function, args } if METHODS.contains(&name.as_str()) && starts_with_method(tree, name, *function) => {
+            Some((name.as_str(), args.as_slice()))
+        }
         _ => None,
     };
     let calls = chain.calls.iter().filter(|c| METHODS.contains(&c.name.as_str())).map(|c| (c.name.as_str(), c.args.as_slice()));
-    start.into_iter().chain(calls)
+    // `.placeholder("Find", color)`: only the first is text.
+    start.into_iter().chain(calls).map(|(name, args)| (name, if name == "placeholder" { args.get(..1).unwrap_or(args) } else { args }))
+}
+
+/// Whether a chain that starts with a call to `name` starts with a method, not with a function of the app of that name.
+fn starts_with_method(tree: &Tree, name: &str, function: Option<usize>) -> bool {
+    if let Some(f) = function.and_then(|f| tree.functions.get(f)) {
+        return f.kind == Kind::Method;
+    }
+    // Several have the name. The reader starts a chain with a method only when each of that name returns an element.
+    let mut methods = tree.functions.iter().filter(|f| f.kind == Kind::Method && f.name == name).peekable();
+    methods.peek().is_some() && methods.all(|f| f.returns == Returns::Element)
 }
 
 /// Files are in the order of their paths, so this is that order and then the order in a file.
@@ -190,6 +206,35 @@ mod tests {
         let (_, l) = listing("fn w(b: Button) -> El { Widget::new().label(\"W\").child(b.help(\"H\")) }");
         let found: Vec<&str> = l.literals.iter().map(|l| l.value.as_str()).collect();
         assert_eq!(found, ["W", "H"]);
+    }
+
+    /// The app has a method `label` of its own, and the reader knows methods by name: a widget's label is still listed.
+    #[test]
+    fn a_label_is_listed_when_the_app_has_a_method_of_that_name() {
+        let (_, l) = listing(concat!(
+            "use rune::{El, row};\nimpl Badge { fn label(self, s: &'static str) -> El { row() } }\n",
+            "fn v(b: Badge) -> El { row().child(Button::new(\"id\").label(\"Save\")).child(b.label(\"New\")) }",
+        ));
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Save", "New"]);
+        assert_eq!(l.calls, 2);
+    }
+
+    /// A helper that is named as a builder is one all the same: what it is given isn't followed yet (#19).
+    #[test]
+    fn a_label_function_of_the_app_is_no_builder() {
+        let (_, l) = listing(concat!(
+            "use rune::{El, text};\nimpl Badge { fn label(self) -> &'static str { \"b\" } }\n",
+            "fn label(s: &str) -> El { text(s) }\nfn v() -> El { label(\"Mine\") }",
+        ));
+        assert!(l.literals.is_empty(), "{:?}", l.literals);
+        assert_eq!(l.not_read.len(), 1);
+    }
+
+    #[test]
+    fn the_color_of_a_placeholder_is_no_text() {
+        let (_, l) = listing(&view("row().placeholder(\"Find\", rgb(\"#888888\")).placeholder(s.hint, p.faint)"));
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Find"]);
+        assert_eq!(l.not_read.len(), 1, "{l:?}");
     }
 
     #[test]

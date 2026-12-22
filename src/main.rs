@@ -46,8 +46,15 @@ fn main() -> ExitCode {
         return ExitCode::from(NO_ANSWER);
     }
     let out = if cli.not_read { not_read(&tree, &listing) } else { literals(&tree, &listing) };
-    // A reader that has seen enough (`| head`) closes the pipe: the exit code still answers.
-    let _ = io::stdout().write_all(out.as_bytes());
+    // A reader that has seen enough (`| head`) closes the pipe: the exit code still answers. Any other failure, such as a
+    // full disk, cuts the list short.
+    let mut stdout = io::stdout().lock();
+    if let Err(e) = stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush())
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("rune-i18n-lint: the list couldn't be written: {e}");
+        return ExitCode::from(NO_ANSWER);
+    }
     for u in &tree.unread {
         eprintln!("{}: not read: the arguments of `{}!` aren't expressions", tree.show(&u.place), u.name);
     }

@@ -31,8 +31,16 @@ What happens to a literal:
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one.
 
+These it doesn't see, and doesn't count:
+
+- files it doesn't read: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
+  behind a link to a directory, or named by `include!`;
+- text given to another builder of Rune's (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
+  of another crate (`Cell::text("OK")`);
+- a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`.
+
 On mek's `app` crate (mek at `eddb23b`, 38 files, 15,865 lines) it lists 118 literals from 173 calls of text builders;
-116 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. That takes 0.26 to 0.28 s over five
+114 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. That takes 0.26 to 0.28 s over five
 runs: a release build on a 4-vCPU Intel Xeon at 2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's
 checkout.
 
@@ -62,8 +70,8 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | Every file was read and the literals were listed (`--not-read`: the arguments) |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, or a file that can't be read or parsed. It names each |
+| 0 | Every file it looks at (see above) was read, and the literals were listed (`--not-read`: the arguments) |
+| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file that can't be read or parsed, which it names, or a list that couldn't be written |
 
 ## License
 
