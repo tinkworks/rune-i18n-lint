@@ -1,0 +1,253 @@
+//! The string literals given to text builders, from the chains the reader found.
+
+use std::collections::BTreeMap;
+
+use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
+
+/// The builder whose argument is text a person reads.
+const BUILDER: &str = "text";
+/// The methods whose argument is text a person reads or hears.
+const METHODS: &[&str] = &["label", "help", "placeholder", "description"];
+
+/// A string literal given to a text builder.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Literal {
+    pub(crate) place: Place,
+    /// `text`, or the method: `label`.
+    pub(crate) builder: String,
+    pub(crate) value: String,
+    /// The macro it is an argument of: `format`.
+    pub(crate) in_macro: Option<String>,
+}
+
+/// An argument of a text builder that isn't only string literals.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotRead {
+    pub(crate) place: Place,
+    pub(crate) builder: String,
+    pub(crate) why: Why,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A variable or a constant: its value isn't followed.
+    Name,
+    /// Something else with no string literal in it: a call, a field.
+    NoLiteral,
+    /// String literals and other code: an `if`, a `match`, `format!`. Its literals are listed.
+    Partly,
+}
+
+impl Why {
+    pub(crate) fn says(self) -> &'static str {
+        match self {
+            Why::Name => "a variable or constant, whose value isn't followed",
+            Why::NoLiteral => "no string literal in it",
+            Why::Partly => "its literals are listed, the rest of it isn't followed",
+        }
+    }
+}
+
+/// What [`list`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    /// Each once, by file and then as they are written.
+    pub(crate) literals: Vec<Literal>,
+    /// By file and then as they are written.
+    pub(crate) not_read: Vec<NotRead>,
+    /// Calls of a text builder outside test code.
+    pub(crate) calls: usize,
+    /// String literals given to a text builder in code only compiled for tests, which aren't listed.
+    pub(crate) in_tests: usize,
+}
+
+/// Every string literal given to a text builder in `tree`, and every argument of one that isn't a literal.
+pub(crate) fn list(tree: &Tree) -> Listing {
+    let mut literals = BTreeMap::new();
+    let mut not_read = BTreeMap::new();
+    let mut listing = Listing::default();
+    for chain in &tree.chains {
+        for (builder, args) in text_calls(tree, chain) {
+            if chain.test {
+                listing.in_tests += args.iter().map(|a| a.strings.len()).sum::<usize>();
+                continue;
+            }
+            listing.calls += 1;
+            for arg in args {
+                for s in &arg.strings {
+                    let literal = Literal {
+                        place: s.place.clone(),
+                        builder: builder.to_string(),
+                        value: s.value.clone(),
+                        in_macro: s.in_macro.clone(),
+                    };
+                    literals.entry(key(&s.place)).or_insert(literal);
+                }
+                let why = match (&arg.kind, arg.strings.is_empty()) {
+                    (ArgKind::Text(_), _) => continue,
+                    (ArgKind::Name(_), true) => Why::Name,
+                    (_, true) => Why::NoLiteral,
+                    (_, false) => Why::Partly,
+                };
+                not_read.entry(key(&arg.place)).or_insert(NotRead { place: arg.place.clone(), builder: builder.to_string(), why });
+            }
+        }
+    }
+    listing.literals = literals.into_values().collect();
+    listing.not_read = not_read.into_values().collect();
+    listing
+}
+
+/// The calls of `chain` that are text builders, each with the arguments that may be text.
+fn text_calls<'t>(tree: &Tree, chain: &'t Chain) -> impl Iterator<Item = (&'t str, &'t [Arg])> {
+    let start = match &chain.start {
+        Start::Builder { name, args } if name == BUILDER => Some((name.as_str(), args.as_slice())),
+        // The reader knows a method by its name alone. When the app has a method `label` that returns an element, a chain
+        // on something out of sight begins with that call: `Button::new("id").label("Save")`.
+        Start::Function { name, function, args } if METHODS.contains(&name.as_str()) && starts_with_method(tree, name, *function) => {
+            Some((name.as_str(), args.as_slice()))
+        }
+        _ => None,
+    };
+    let calls = chain.calls.iter().filter(|c| METHODS.contains(&c.name.as_str())).map(|c| (c.name.as_str(), c.args.as_slice()));
+    // `.placeholder("Find", color)`: only the first is text.
+    start.into_iter().chain(calls).map(|(name, args)| (name, if name == "placeholder" { args.get(..1).unwrap_or(args) } else { args }))
+}
+
+/// Whether a chain that starts with a call to `name` starts with a method, not with a function of the app of that name.
+fn starts_with_method(tree: &Tree, name: &str, function: Option<usize>) -> bool {
+    if let Some(f) = function.and_then(|f| tree.functions.get(f)) {
+        return f.kind == Kind::Method;
+    }
+    // Several have the name. The reader starts a chain with a method only when each of that name returns an element.
+    let mut methods = tree.functions.iter().filter(|f| f.kind == Kind::Method && f.name == name).peekable();
+    methods.peek().is_some() && methods.all(|f| f.returns == Returns::Element)
+}
+
+/// Files are in the order of their paths, so this is that order and then the order in a file.
+fn key(place: &Place) -> (usize, usize) {
+    (place.file, place.bytes.start)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rune_a11y_lint::{Names, read_files};
+
+    use super::*;
+
+    fn listing(text: &str) -> (Tree, Listing) {
+        let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
+        let listing = list(&tree);
+        (tree, listing)
+    }
+
+    /// `line:column builder value`, one for each literal.
+    fn literals(text: &str) -> Vec<String> {
+        let (_, l) = listing(text);
+        l.literals.iter().map(|l| format!("{}:{} {} {}", l.place.line, l.place.column, l.builder, l.value)).collect()
+    }
+
+    fn view(body: &str) -> String {
+        format!("use rune::{{El, row, text}};\nfn view(s: &S) -> El {{\n{body}\n}}")
+    }
+
+    #[test]
+    fn lists_each_builder_once_in_the_order_written() {
+        let text = view(
+            "row().label(\"Save\").child(text(\"Saved\").help(\"Help\"))\n.placeholder(\"Find\").description(\"Describes\").key(\"not-text\")",
+        );
+        assert_eq!(
+            literals(&text),
+            ["3:13 label Save", "3:32 text Saved", "3:46 help Help", "4:14 placeholder Find", "4:34 description Describes"]
+        );
+    }
+
+    #[test]
+    fn lists_the_literals_in_branches_and_raw_strings() {
+        let text = view(
+            "row().label(if s.on { \"On\" } else { \"Off\" })\n.child(text(match s.k { K::A => \"Alpha\", _ => \"Other\" }))\n.help(r#\"Raw \"q\"\"#)",
+        );
+        assert_eq!(literals(&text), ["3:23 label On", "3:37 label Off", "4:33 text Alpha", "4:47 text Other", "5:7 help Raw \"q\""]);
+        let (_, l) = listing(&text);
+        let partly: Vec<&str> = l.not_read.iter().map(|n| n.builder.as_str()).collect();
+        assert_eq!(partly, ["label", "text"], "{l:?}");
+        assert!(l.not_read.iter().all(|n| n.why == Why::Partly));
+    }
+
+    #[test]
+    fn a_literal_in_a_macro_is_listed_with_the_macro() {
+        let (_, l) = listing(&view("text(format!(\"{} items\", s.n)).label(tr!(\"save\"))"));
+        let found: Vec<(&str, Option<&str>)> = l.literals.iter().map(|l| (l.value.as_str(), l.in_macro.as_deref())).collect();
+        assert_eq!(found, [("{} items", Some("format")), ("save", Some("tr"))]);
+    }
+
+    #[test]
+    fn what_isnt_a_literal_is_counted_as_not_read() {
+        let text =
+            format!("const SAVE: &str = \"Save\";\n{}", view("let l = \"Held\";\nrow().child(text(SAVE)).child(text(l)).label(s.name())"));
+        let (tree, l) = listing(&text);
+        assert!(l.literals.is_empty(), "{:?}", l.literals);
+        let found: Vec<(String, &str, Why)> = l.not_read.iter().map(|n| (tree.show(&n.place), n.builder.as_str(), n.why)).collect();
+        assert_eq!(
+            found,
+            [
+                ("src/lib.rs:5:18".into(), "text", Why::Name),
+                ("src/lib.rs:5:36".into(), "text", Why::Name),
+                ("src/lib.rs:5:46".into(), "label", Why::NoLiteral)
+            ]
+        );
+        assert_eq!(l.calls, 3);
+    }
+
+    #[test]
+    fn a_label_on_something_out_of_sight_is_listed() {
+        let (_, l) = listing("fn w(b: Button) -> El { Widget::new().label(\"W\").child(b.help(\"H\")) }");
+        let found: Vec<&str> = l.literals.iter().map(|l| l.value.as_str()).collect();
+        assert_eq!(found, ["W", "H"]);
+    }
+
+    /// The app has a method `label` of its own, and the reader knows methods by name: a widget's label is still listed.
+    #[test]
+    fn a_label_is_listed_when_the_app_has_a_method_of_that_name() {
+        let (_, l) = listing(concat!(
+            "use rune::{El, row};\nimpl Badge { fn label(self, s: &'static str) -> El { row() } }\n",
+            "fn v(b: Badge) -> El { row().child(Button::new(\"id\").label(\"Save\")).child(b.label(\"New\")) }",
+        ));
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Save", "New"]);
+        assert_eq!(l.calls, 2);
+    }
+
+    /// A helper that is named as a builder is one all the same: what it is given isn't followed yet (#19).
+    #[test]
+    fn a_label_function_of_the_app_is_no_builder() {
+        let (_, l) = listing(concat!(
+            "use rune::{El, text};\nimpl Badge { fn label(self) -> &'static str { \"b\" } }\n",
+            "fn label(s: &str) -> El { text(s) }\nfn v() -> El { label(\"Mine\") }",
+        ));
+        assert!(l.literals.is_empty(), "{:?}", l.literals);
+        assert_eq!(l.not_read.len(), 1);
+    }
+
+    #[test]
+    fn the_color_of_a_placeholder_is_no_text() {
+        let (_, l) = listing(&view("row().placeholder(\"Find\", rgb(\"#888888\")).placeholder(s.hint, p.faint)"));
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Find"]);
+        assert_eq!(l.not_read.len(), 1, "{l:?}");
+    }
+
+    #[test]
+    fn test_code_is_counted_not_listed() {
+        let text = format!("{}\n#[cfg(test)]\nmod tests {{ fn t() -> El {{ text(\"T\").label(\"L\") }} }}", view("text(\"Shown\")"));
+        let (_, l) = listing(&text);
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Shown"]);
+        assert_eq!((l.in_tests, l.calls), (2, 1));
+    }
+
+    #[test]
+    fn a_text_function_of_the_app_is_no_builder() {
+        let (_, l) = listing("use rune::El;\nfn text(s: &str) -> El { todo!() }\nfn v() -> El { text(\"Mine\").label(\"L\") }");
+        assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["L"]);
+    }
+}

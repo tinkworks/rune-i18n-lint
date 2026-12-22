@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+# The reader of Rune views, shared with rune-a11y-lint. Not on crates.io: a commit of its main.
+rune-a11y-lint = { version = "0.1.0", git = "https://github.com/tinkworks/rune-a11y-lint", rev = "4d7101d82f278bdcc481389963e52c66b3a45746" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -31,6 +33,10 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 needless_pass_by_value = "allow"
 format_push_string = "allow"
+
+# Fixtures are read by the tests, never compiled.
+[package.metadata.cargo-shear]
+ignored-paths = ["tests/fixtures/**/*.rs"]
 
 [profile.dev]
 debug = "line-tables-only"
