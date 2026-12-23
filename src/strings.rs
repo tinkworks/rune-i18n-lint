@@ -1,8 +1,10 @@
 //! The string literals given to text builders, from the chains the reader found.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
+
+use crate::roles::{self, Role};
 
 /// The builder whose argument is text a person reads.
 const BUILDER: &str = "text";
@@ -18,6 +20,7 @@ pub(crate) struct Literal {
     pub(crate) value: String,
     /// The macro it is an argument of: `format`.
     pub(crate) in_macro: Option<String>,
+    pub(crate) role: Role,
 }
 
 /// An argument of a text builder that isn't only string literals.
@@ -59,12 +62,15 @@ pub(crate) struct Listing {
     pub(crate) calls: usize,
     /// String literals given to a text builder in code only compiled for tests, which aren't listed.
     pub(crate) in_tests: usize,
+    /// String literals in an argument that decide which text it is. The reader leaves them out, so `literals` has none.
+    pub(crate) deciding: usize,
 }
 
 /// Every string literal given to a text builder in `tree`, and every argument of one that isn't a literal.
 pub(crate) fn list(tree: &Tree) -> Listing {
     let mut literals = BTreeMap::new();
     let mut not_read = BTreeMap::new();
+    let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
     for chain in &tree.chains {
         for (builder, args) in text_calls(tree, chain) {
@@ -74,12 +80,26 @@ pub(crate) fn list(tree: &Tree) -> Listing {
             }
             listing.calls += 1;
             for arg in args {
+                let found = if let ArgKind::Text(_) = arg.kind { None } else { roles::of(tree.text(&arg.place)) };
+                for (at, _) in found.iter().flatten().filter(|(_, r)| *r == Role::Decides) {
+                    deciding.insert((arg.place.file, arg.place.bytes.start + at));
+                }
                 for s in &arg.strings {
+                    let role = match (&arg.kind, &found) {
+                        (ArgKind::Text(_), _) => Role::Text { template: false },
+                        (_, None) => Role::not_followed("in an argument that doesn't parse alone"),
+                        (_, Some(found)) => {
+                            let at = s.place.bytes.start.checked_sub(arg.place.bytes.start);
+                            let role = found.iter().find(|(start, _)| Some(*start) == at).map(|(_, r)| r.clone());
+                            role.unwrap_or_else(|| Role::not_followed("not found when its argument was read again"))
+                        }
+                    };
                     let literal = Literal {
                         place: s.place.clone(),
                         builder: builder.to_string(),
                         value: s.value.clone(),
                         in_macro: s.in_macro.clone(),
+                        role,
                     };
                     literals.entry(key(&s.place)).or_insert(literal);
                 }
@@ -94,6 +114,7 @@ pub(crate) fn list(tree: &Tree) -> Listing {
         }
     }
     listing.literals = literals.into_values().collect();
+    listing.deciding = deciding.len();
     listing.not_read = not_read.into_values().collect();
     listing
 }

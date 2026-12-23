@@ -42,7 +42,12 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never
   here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
-- `tests/cli.rs`: runs the built binary on `tests/fixtures/`.
+- `src/roles.rs`: what each literal in an argument is (the text, a key, given to other code), from the argument parsed
+  again with `syn`. A key is the name given to `rune-i18n`'s `Key::named` or `PluralKey::named`, never guessed from its
+  look.
+- `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, found by `src/comments.rs`.
+- `tests/cli.rs`: runs the built binary on `tests/fixtures/`. A rule has a fixture that fails (`<rule>_fails`, with `_` for
+  `-`) and one that passes (`<rule>_passes`).
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
 ## Next
@@ -52,7 +57,7 @@ In this order:
 1. Read a tree's Rust files and list the strings given to text builders, with `syn`. No files, or a file that can't be
    parsed, is exit code 2. Built, on rune-a11y-lint's reader.
 2. `untranslated-text`: a literal with a letter in it, given to a builder a person reads or hears. Not a key, an
-   identifier or a test. A site that is right on purpose carries `// i18n-ok(<rule>): <why>`.
+   identifier or a test. A site that is right on purpose carries `// i18n-ok(<rule>): <why>`. Built.
 3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes.
 4. The catalogs: placeholders that differ between languages, missing keys, unused keys. Rune's codegen already rejects
    invalid ICU messages and falls back to the source language for a missing key: don't check the first again.
