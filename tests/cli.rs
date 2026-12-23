@@ -169,7 +169,7 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
         stderr(&out),
         concat!(
             "0 findings, 1 silenced, among 10 string literals from 9 text builder calls in 1 files\n",
-            "not checked: 2 catalog keys, 0 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
+            "not checked: 2 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
             "not read: 1 literals given to code that isn't followed, 5 arguments (5 of them in part), 0 macros\n",
         )
     );

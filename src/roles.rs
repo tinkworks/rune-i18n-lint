@@ -131,9 +131,14 @@ impl Roles {
         };
         for (i, a) in args.iter().enumerate() {
             match a {
-                Expr::Lit(l) if format && i == 0 => {
-                    if let Lit::Str(s) = &l.lit {
-                        self.0.push((s.span().byte_range().start, Role::Text { template: true }));
+                // `"{n} items"`, or `concat!("{n}", " items")`: each part is a template.
+                _ if format && i == 0 => {
+                    let before = self.0.len();
+                    self.value(a);
+                    for (_, role) in self.0.iter_mut().skip(before) {
+                        if let Role::Text { template } = role {
+                            *template = true;
+                        }
                     }
                 }
                 // `format!("{n} items", n = count)`
@@ -263,6 +268,10 @@ mod tests {
         assert_eq!(
             roles(r#"format!("{} of {n}", if a { "All" } else { "Some" }, n = "many")"#),
             [("{} of {n}".into(), Role::Text { template: true }), ("All".into(), TEXT), ("Some".into(), TEXT), ("many".into(), TEXT)]
+        );
+        assert_eq!(
+            roles(r#"format!(concat!("{n}", " new"), n = "two")"#),
+            [("{n}".into(), Role::Text { template: true }), (" new".into(), Role::Text { template: true }), ("two".into(), TEXT)]
         );
         assert_eq!(roles(r#"concat!("Sa", "ve")"#), [("Sa".into(), TEXT), ("ve".into(), TEXT)]);
         assert_eq!(roles(r#"String::from("Save") + "d""#), [("Save".into(), TEXT), ("d".into(), TEXT)]);

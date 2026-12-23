@@ -9,9 +9,9 @@ pub fn view(s: &State) -> El {
     col()
         // Text from the catalog: the literal is a key.
         .child(text(I18N.text(Key::named(KEYS, "inbox.title"))).help(I18N.text(Key::named(KEYS, "inbox.help"))))
-        // Like an identifier, or without a letter.
+        // Like an identifier, or without a letter. "newest" decides which text.
         .child(row().label("user_id").placeholder("https://example.com", s.faint).description("{}"))
-        .child(text(if s.open { "▾" } else { "▸" }))
+        .child(text(if s.sort == "newest" { "▾" } else { "▸" }))
         .child(text(format!("{} · {:>3}", s.unread, s.total)))
         // Silenced, with a reason.
         .child(text("mek")) // i18n-ok(untranslated-text): the product's name, the same in every language

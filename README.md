@@ -24,9 +24,10 @@ What `untranslated-text` passes over, each counted in the summary:
 - a catalog key: the name given to `rune-i18n`'s `Key::named(KEYS, "inbox.title")` or `PluralKey::named(PLURALS, "items")`,
   wherever that call stands in the argument, except inside a macro it doesn't read (see below). It is known by that
   call, not by how the literal looks;
-- a literal that decides which text, and isn't it: a `match` pattern, a comparison;
+- a literal that decides which text, and isn't it: a `match` pattern, a condition, a comparison. One inside code it doesn't
+  follow (`t(if s.k == "a" { … })`) isn't counted;
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
-  (`user_id`, `https://example.com`, `iPhone`);
+  (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
 - a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
   macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what

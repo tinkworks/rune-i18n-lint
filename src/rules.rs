@@ -42,6 +42,8 @@ pub(crate) struct Checked {
 /// Every finding among the literals of `listing`, and every silencing comment in `tree` that is wrong.
 pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
     let silencers: Vec<Vec<Silencer>> = tree.files.iter().map(|f| comments::silencers(&f.text)).collect();
+    let pardons: Vec<Vec<Option<usize>>> =
+        tree.files.iter().zip(&silencers).map(|(f, found)| pardons(&f.text, found, UNTRANSLATED_TEXT)).collect();
     let mut used = HashSet::new();
     let mut checked = Checked::default();
     for l in &listing.literals {
@@ -56,7 +58,8 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
             continue;
         }
         let file = l.place.file;
-        let message = match pardon(tree, &silencers, file, l.place.line, UNTRANSLATED_TEXT) {
+        let pardon = pardons.get(file).and_then(|lines| *lines.get(l.place.line.checked_sub(1)?)?);
+        let message = match pardon.and_then(|at| Some((at, silencers.get(file)?.get(at)?.reason))) {
             Some((at, reason)) => {
                 used.insert((file, at));
                 if reason {
@@ -96,19 +99,27 @@ fn shown(l: &Literal) -> String {
     }
 }
 
-/// The silencing comment for `rule` on `line` of `file`, or in the comments right above it, the nearest first: its index
-/// among the file's, and whether it gives a reason.
-fn pardon(tree: &Tree, silencers: &[Vec<Silencer>], file: usize, line: usize, rule: &str) -> Option<(usize, bool)> {
-    let found = silencers.get(file)?;
-    let text = tree.files.get(file)?.text.as_str();
-    let lines: Vec<&str> = text.lines().take(line).collect();
-    let above = (1..line).rev().take_while(|&l| lines.get(l - 1).is_some_and(|t| t.trim_start().starts_with("//")));
-    std::iter::once(line)
-        .chain(above)
-        .find_map(|l| found.iter().position(|s| s.line == l && s.rule == rule).map(|at| (at, found[at].reason)))
+/// For each line of `text`, the silencing comment for `rule` on it or in the comments right above it, the nearest first:
+/// its index in `found`, which is in the order of the lines. One pass, so many findings in one long file stay quick.
+fn pardons(text: &str, found: &[Silencer], rule: &str) -> Vec<Option<usize>> {
+    let mut silencers = found.iter().enumerate().peekable();
+    let mut above = None;
+    let mut pardons = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut here = above;
+        while let Some((at, s)) = silencers.next_if(|(_, s)| s.line <= i + 1) {
+            if s.rule == rule {
+                here = Some(at);
+            }
+        }
+        pardons.push(here);
+        above = here.filter(|_| line.trim_start().starts_with("//"));
+    }
+    pardons
 }
 
-/// The text of `value` without a template's `{name}`s: `{{` and `}}` are a brace.
+/// The text of `value` with a `0` for each `{name}` of a template, which has no letter and keeps what stands on its two
+/// sides from being read as one word: `{{` and `}}` are a brace.
 fn outside_placeholders(value: &str, template: bool) -> String {
     if !template {
         return value.to_string();
@@ -131,6 +142,7 @@ fn outside_placeholders(value: &str, template: bool) -> String {
                         break;
                     }
                 }
+                out.push('0');
             }
             c => out.push(c),
         }
@@ -138,10 +150,11 @@ fn outside_placeholders(value: &str, template: bool) -> String {
     out
 }
 
-/// One word written as code, not as a person writes: `user_id`, `serde::Value`, `https://…`, `iPhone`.
+/// One word written as code, not as a person writes: `user_id`, `serde::Value`, `https://…`, `iPhone`. Not with a letter
+/// outside ASCII: a sentence of a script without spaces, `在GitHub上打开`, looks like one word.
 fn identifier(text: &str) -> bool {
     let text = text.trim();
-    if text.is_empty() || text.chars().any(char::is_whitespace) {
+    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || (c.is_alphabetic() && !c.is_ascii())) {
         return false;
     }
     let camel = text.chars().zip(text.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
@@ -257,7 +270,25 @@ mod tests {
 
     #[test]
     fn placeholders_are_left_out() {
-        assert_eq!(outside_placeholders("{n} of {{all}} {:>8}", true), " of {all} ");
+        assert_eq!(outside_placeholders("{n} of {{all}} {:>8}", true), "0 of {all} 0");
         assert_eq!(outside_placeholders("{n}", false), "{n}");
+        assert_eq!(findings(&view("text(format!(\"Hello{}World\", s.n))")).len(), 1);
+        assert_eq!(findings(&view("text(format!(concat!(\"{name}\", \"→\"), name = 1))")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_identifier_is_one_word_written_as_code() {
+        for code in ["user_id", "serde::Value", "https://x.dev", "iPhone", " user_id "] {
+            assert!(identifier(code), "{code}");
+        }
+        for text in ["Save", "Open user_id", "在GitHub上打开", "e.g.", ""] {
+            assert!(!identifier(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_nearest_comment_for_the_rule_silences() {
+        let text = "// i18n-ok(a)\n// i18n-ok(b): other\n// more\nx // i18n-ok(a): near\ny";
+        assert_eq!(pardons(text, &comments::silencers(text), "a"), [Some(0), Some(0), Some(0), Some(2), None]);
     }
 }

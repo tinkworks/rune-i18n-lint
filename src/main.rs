@@ -115,7 +115,7 @@ fn summary(tree: &Tree, listing: &Listing, checked: &Checked, partly: usize) {
         listing.calls,
         tree.files.len(),
         count(|r| *r == Role::Key),
-        count(|r| *r == Role::Decides),
+        listing.deciding,
         checked.identifiers,
         checked.no_letter,
         listing.in_tests,
