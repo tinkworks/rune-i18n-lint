@@ -5,6 +5,7 @@ mod catalogs;
 mod change;
 mod comments;
 mod config;
+mod files;
 mod json;
 mod lookups;
 mod macros;
@@ -18,11 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use rune_a11y_lint::{Tree, read};
+use rune_a11y_lint::Tree;
 
 use crate::baseline::{Baseline, Compared};
 use crate::change::{Change, Site};
 use crate::config::Words;
+use crate::files::Excluded;
 use crate::roles::Role;
 use crate::rules::Finding;
 use crate::strings::Listing;
@@ -53,7 +55,7 @@ struct Cli {
     base: Option<String>,
     /// A TOML file that names the text builders, instead of Rune's: `builders = ["text"]`, `methods = ["label"]`, and the
     /// lookups of the app's own catalog: `lookups = [{ method = "text", key = 0, from = "k::*" }]`. `baseline = "FILE"` is
-    /// --baseline, from the directory of this file
+    /// --baseline, from the directory of this file. `exclude = ["src/gallery/**"]` leaves files under ROOT out
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Accept the old untranslated texts that FILE counts for each file: fail only for a file with more of them than its
@@ -85,14 +87,18 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
         return added(cli, words, rev);
     }
     let stored = stored(cli, words)?;
-    let tree = read(&cli.root, &words.names()).map_err(|why| why.to_string())?;
+    let mut excluded = Excluded::by(if cli.root.is_file() { &[] } else { &words.exclude });
+    let tree = excluded.read(&cli.root, &words.names())?;
     let listing = strings::list(&tree, words);
     if listing.calls == 0 {
-        return Err(format!("{}: no text builder outside tests in {} files", cli.root.display(), tree.files.len()));
+        let but = if excluded.files == 0 { String::new() } else { format!("; {} are excluded", excluded.files) };
+        return Err(format!("{}: no text builder outside tests in {} files{but}", cli.root.display(), tree.files.len()));
     }
-    let checked = if cli.strings || cli.not_read { None } else { Some(check(&cli.root, &tree, &listing)?) };
+    let checked = if cli.strings || cli.not_read { None } else { Some(check(cli, &tree, &listing, &mut excluded)?) };
     if let (Some(path), Some(checked)) = (&cli.write_baseline, &checked) {
-        return write_baseline(&cli.root, path, &tree, checked);
+        let code = write_baseline(&cli.root, path, &tree, checked)?;
+        left_out(cli, words, excluded.files);
+        return Ok(code);
     }
     let compared = checked.as_ref().zip(stored).map(|(c, (path, stored))| (path, stored.compare(&Baseline::of(&cli.root, &c.findings))));
     let fails = |f: &&Finding| compared.as_ref().is_none_or(|(_, c)| c.fails(&cli.root, f));
@@ -107,6 +113,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     unread(&tree);
     if let Some(checked) = &checked {
         summary(&tree, words, &listing, checked, false);
+        left_out(cli, words, excluded.files);
         let lower = compared.is_some_and(|(path, compared)| {
             beside(path, &compared, checked.findings.len());
             cli.strict_baseline && !compared.under.is_empty()
@@ -125,6 +132,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
         tree.unread.len(),
     );
     looked_up(words, &listing);
+    left_out(cli, words, excluded.files);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -169,11 +177,16 @@ fn beside(path: &Path, compared: &Compared, all: usize) {
 
 /// `--base`: the findings in the files and catalogs the change touches that weren't there before it.
 fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
-    let change = Change::since(&cli.root, rev, "json")?;
-    let manifests = catalogs::touched(&change);
+    let change = Change::since(&cli.root, rev, "json", &words.exclude)?;
+    let mut manifests = catalogs::touched(&change);
+    let mut excluded = Excluded::by(if cli.root.is_file() { &[] } else { &words.exclude });
+    excluded.take_from(&mut manifests, &cli.root);
+    let excluded = excluded.files + change.excluded();
     // Not a pass by default: the diff was read, and git has Rust files there.
     if change.files() == 0 && manifests.is_empty() {
-        eprintln!("{}: no .rs file and no catalog there changed since {}: nothing is added", cli.root.display(), change.base());
+        let but = if excluded == 0 { "" } else { " that isn't excluded" };
+        eprintln!("{}: no .rs file and no catalog there{but} changed since {}: nothing is added", cli.root.display(), change.base());
+        left_out(cli, words, excluded);
         return Ok(ExitCode::SUCCESS);
     }
     let names = words.names();
@@ -206,6 +219,10 @@ fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
     let new = checked.findings.len();
     eprintln!("since {}, in the changed files and catalogs only; {} more findings there aren't new", change.base(), all - new);
     summary(&tree, words, &listing, &checked, true);
+    left_out(cli, words, excluded);
+    if !words.exclude.is_empty() && !cli.root.is_file() {
+        eprintln!("not checked with --base: whether each glob of `exclude` matches a file, which needs all of them");
+    }
     Ok(if new == 0 { ExitCode::SUCCESS } else { ExitCode::from(FOUND) })
 }
 
@@ -237,6 +254,18 @@ fn looked_up(words: &Words, listing: &Listing) {
     }
 }
 
+/// How many files the globs of the `--config` file left out, when it has any.
+fn left_out(cli: &Cli, words: &Words, files: usize) {
+    if words.exclude.is_empty() {
+        return;
+    }
+    if cli.root.is_file() {
+        eprintln!("`exclude` leaves nothing out here: {} is one file", cli.root.display());
+    } else {
+        eprintln!("{files} files excluded, by the globs that --config names");
+    }
+}
+
 /// How many arguments were read only in part.
 fn partly(listing: &Listing) -> usize {
     listing.not_read.iter().filter(|n| n.why == strings::Why::Partly).count()
@@ -261,10 +290,14 @@ impl AllChecked {
 }
 
 /// Runs every rule, or says which files couldn't be read.
-fn check(root: &Path, tree: &Tree, listing: &Listing) -> Result<AllChecked, String> {
-    let found = catalogs::read(root).map_err(|causes| causes.join("\n"))?;
+fn check(cli: &Cli, tree: &Tree, listing: &Listing, excluded: &mut Excluded<'_>) -> Result<AllChecked, String> {
+    let found = catalogs::read(&cli.root, excluded).map_err(|causes| causes.join("\n"))?;
     let catalogs = catalogs::check(&found.catalogs, Some(tree))?;
-    Ok(AllChecked::of(rules::check(tree, listing), catalogs, found))
+    let mut text = rules::check(tree, listing);
+    if let Some(config) = &cli.config {
+        text.findings.append(&mut excluded.unmatched(config, &cli.root));
+    }
+    Ok(AllChecked::of(text, catalogs, found))
 }
 
 /// `src/ui.rs:12:20: untranslated-text: "Save" given to .label() is written in the code, not taken from a catalog`

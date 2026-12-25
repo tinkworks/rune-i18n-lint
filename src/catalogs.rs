@@ -11,6 +11,7 @@ use proc_macro2::TokenTree;
 use rune_a11y_lint::Tree;
 
 use crate::change::Change;
+use crate::files::{self, Excluded};
 use crate::json::{self, Json};
 use crate::macros;
 use crate::rules::{Finding, MISSING_KEY, PLACEHOLDER_MISMATCH, UNUSED_KEY};
@@ -72,17 +73,14 @@ pub(crate) struct Checked {
     pub(crate) icu: usize,
 }
 
-/// Every catalog under `root`, in the order of their paths. All or nothing: each cause names a file. A root that is a
-/// file has none.
-pub(crate) fn read(root: &Path) -> Result<Found, Vec<String>> {
-    let (mut manifests, mut causes) = (Vec::new(), Vec::new());
-    if root.is_dir() {
-        list(root, false, &mut manifests, &mut causes);
+/// Every catalog under `root`, in the order of their paths, but those whose manifest is `excluded`. All or nothing: each
+/// cause names a file. A root that is a file has none.
+pub(crate) fn read(root: &Path, excluded: &mut Excluded<'_>) -> Result<Found, Vec<String>> {
+    if !root.is_dir() {
+        return Ok(Found::default());
     }
-    manifests.sort();
-    if !causes.is_empty() {
-        return Err(causes);
-    }
+    let mut manifests = files::under(root, &|path| path.file_name().is_some_and(|name| name == MANIFEST))?;
+    excluded.take_from(&mut manifests, root);
     read_all(&manifests, &on_disk)
 }
 
@@ -126,31 +124,6 @@ pub(crate) fn read_all(manifests: &[PathBuf], load: Load<'_>) -> Result<Found, V
         }
     }
     if causes.is_empty() { Ok(found) } else { Err(causes) }
-}
-
-/// The manifests under `dir`, in the directories the reader looks in for Rust files.
-fn list(dir: &Path, in_src: bool, found: &mut Vec<PathBuf>, causes: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => return causes.push(format!("{}: {e}", dir.display())),
-    };
-    for entry in entries {
-        let (path, kind) = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
-            Ok(found) => found,
-            Err(e) => {
-                causes.push(format!("{}: {e}", dir.display()));
-                continue;
-            }
-        };
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if kind.is_dir() {
-            if !name.starts_with('.') && (in_src || !matches!(name.as_str(), "target" | "vendor" | "node_modules")) {
-                list(&path, in_src || name == "src", found, causes);
-            }
-        } else if name == MANIFEST {
-            found.push(path);
-        }
-    }
 }
 
 /// The catalog whose manifest is `path`, or `None` when that file isn't Rune's.

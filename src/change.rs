@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 
 use rune_a11y_lint::{Names, Tree, read_files};
 
+use crate::files::{Glob, excluded};
+
 /// Each file with its path under the root and its text.
 type Files = Vec<(PathBuf, String)>;
 
@@ -26,6 +28,10 @@ pub(crate) struct Change {
     before: HashMap<PathBuf, String>,
     /// The files that aren't Rust: each path that is there now, or was, with the blob it was.
     others: BTreeMap<PathBuf, Option<String>>,
+    /// The Rust files that aren't read, on either side.
+    exclude: Vec<Glob>,
+    /// How many of the files it touches those are.
+    excluded: usize,
 }
 
 /// One file of `git diff --raw`: a path is there when that side is a plain file.
@@ -46,8 +52,9 @@ pub(crate) struct Site {
 
 impl Change {
     /// What differs under `root` between the working tree, new files included, and where it left `rev`: the Rust
-    /// files, and those with the extension `also`, which [`Change::others`] gives.
-    pub(crate) fn since(root: &Path, rev: &str, also: &str) -> Result<Change, String> {
+    /// files but those that `exclude` matches, and those with the extension `also`, which [`Change::others`] gives. A root
+    /// that is a file is read whatever `exclude` says.
+    pub(crate) fn since(root: &Path, rev: &str, also: &str, exclude: &[Glob]) -> Result<Change, String> {
         let meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
         let (dir, only) = if meta.is_file() {
             let dir = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -74,13 +81,18 @@ impl Change {
         let new = git(&dir, &["ls-files", "-z", "--others", "--exclude-standard", "--", &which, &more], &[])?;
         touched.extend(paths(&new).map(|p| Touched { was: None, now: Some(p) }));
 
-        let wanted = |p: &Path| only.as_ref().map_or_else(|| is_read(p, "rs"), |only| p == only);
+        let exclude = if only.is_some() { &[] } else { exclude };
+        let rust = |p: &Path| only.as_ref().map_or_else(|| is_read(p, "rs"), |only| p == only);
+        let wanted = |p: &Path| rust(p) && !excluded(exclude, p);
         let other = |p: &Path| only.is_none() && is_read(p, also);
         let mut others = BTreeMap::new();
         let mut now = Vec::new();
         let mut blobs = Vec::new();
         let mut before = HashMap::new();
+        let mut left_out = HashSet::new();
         for t in touched {
+            let sides = t.now.iter().chain(t.was.iter().map(|(p, _)| p));
+            left_out.extend(sides.filter(|p| rust(p) && excluded(exclude, p)).cloned());
             if let Some(path) = t.now.as_ref().filter(|p| other(p)) {
                 others.entry(path.clone()).or_insert(None);
             }
@@ -97,12 +109,20 @@ impl Change {
         }
         now.sort();
         blobs.sort();
-        if now.is_empty() && !paths(&git(&dir, &["ls-files", "-z", "--cached", "--", &which], &[])?).any(|p| wanted(&p)) {
-            return Err(format!("{}: git has no .rs file there", root.display()));
+        if now.is_empty() {
+            let tracked = git(&dir, &["ls-files", "-z", "--cached", "--", &which], &[])?;
+            let mut tracked = paths(&tracked).filter(|p| rust(p)).peekable();
+            if tracked.peek().is_none() && left_out.is_empty() {
+                return Err(format!("{}: git has no .rs file there", root.display()));
+            }
+            if !tracked.any(|p| wanted(&p)) {
+                return Err(format!("{}: every .rs file is excluded", root.display()));
+            }
         }
         let now = now.into_iter().map(|p| on_disk(&dir, &p).map(|text| (p, text))).collect::<Result<_, _>>()?;
         let was = contents(&dir, blobs)?;
-        Ok(Change { root: root.to_path_buf(), dir, base, now, was, before, others })
+        let (exclude, excluded) = (exclude.to_vec(), left_out.len());
+        Ok(Change { root: root.to_path_buf(), dir, base, now, was, before, others, exclude, excluded })
     }
 
     /// The first characters of the commit it is compared with.
@@ -113,6 +133,11 @@ impl Change {
     /// How many Rust files it changed or added.
     pub(crate) fn files(&self) -> usize {
         self.now.len()
+    }
+
+    /// How many of the Rust files it touches aren't read.
+    pub(crate) fn excluded(&self) -> usize {
+        self.excluded
     }
 
     /// The files that aren't Rust and are, or were, there, each with the root.
@@ -162,7 +187,8 @@ impl Change {
         // A root that is a file is read alone.
         if self.dir == self.root {
             for path in files.iter().flat_map(|(p, _)| declares(p)) {
-                if !other.contains(path.as_path()) && self.dir.join(&path).is_file() && seen.insert(path.clone()) {
+                let left_out = other.contains(path.as_path()) || excluded(&self.exclude, &path);
+                if !left_out && self.dir.join(&path).is_file() && seen.insert(path.clone()) {
                     let text = on_disk(&self.dir, &path)?;
                     all.push((path, text));
                 }
@@ -371,6 +397,8 @@ mod tests {
             was: Vec::new(),
             before: HashMap::new(),
             others: BTreeMap::new(),
+            exclude: Vec::new(),
+            excluded: 0,
         }
     }
 

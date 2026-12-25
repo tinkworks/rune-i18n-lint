@@ -11,7 +11,7 @@ rune-i18n-lint app              # check every .rs file under app/
 rune-i18n-lint app --strings    # list the string literals given to text builders under app/
 rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
 rune-i18n-lint app --base main  # only what the change since main adds
-rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog
+rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog, files to leave out
 rune-i18n-lint app --baseline i18n-baseline.json  # accept the old findings that file counts, fail when a file has more
 ```
 
@@ -79,6 +79,11 @@ A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the findi
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
 rule that exists, is a finding of its own, named `i18n-ok`. A comment silences only the rule it
 names: a line with findings of two rules needs two comments, one above the other.
+
+One comment can hold for a whole file: `//! i18n-ok(<rule>): <why>` in the file's own doc comment, or
+`// i18n-ok-file(<rule>): <why>` before its first item (a `use` is one). It silences each finding of that rule in the file, and
+each counts as silenced. A comment at the site goes before it. Without a reason all the findings stay, and the comment is a
+finding of its own; so is one that silences nothing, and an `i18n-ok-file` after the first item.
 
 The last three rules read the `rune-i18n` catalogs under the root: each directory with a `locales.json`, in the layers and
 languages that lists, the first of which is the source. So name the directory that holds both the catalog and all the code
@@ -205,11 +210,26 @@ counted. An argument of a text builder that is such a call with its key in sight
 A method is known by its name alone, whatever it is called on. The three rules on catalogs read only `rune-i18n`'s, so they say
 nothing about these keys.
 
+Files that never ship, such as a component gallery or an example, are left out in the same file:
+
+```toml
+exclude = ["src/gallery/**", "examples/**"]
+```
+
+A glob is a whole path from the root, with `/`: `*` is any part of a name, `?` is one character, and `**` alone between two
+`/` is any number of directories. The `.rs` files they match aren't read, so one that doesn't parse is no error and a key
+that only they name is an `unused-key`; nor is a catalog whose `locales.json` they match. The summary counts them:
+`2 files excluded`. A glob that matches no file is a finding named `exclude`, at its line in the config file, so that a
+renamed directory isn't checked again without a word. A glob of another form is exit code 2, and so is a root with every
+`.rs` file excluded. A root that is one file is read whatever `exclude` says. With `--base`, the files are left out before and
+after the change, so text that leaves one is new; whether each glob matches a file isn't checked, because that needs all
+the files.
+
 ### What it doesn't see
 
 These it doesn't see, and doesn't count:
 
-- files it doesn't read: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
+- files it doesn't read, beside those that `exclude` names: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
   behind a link to a directory, or named by `include!`;
 - text given to another builder of Rune's that `--config` doesn't name (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
   of another crate (`Cell::text("OK")`);
@@ -257,7 +277,7 @@ cargo build --release
 | --- | --- |
 | 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read, `--baseline`: no file over its entry and nothing from another rule, `--write-baseline`: it was written) |
 | 1 | At least one finding that no baseline accepts, or with `--strict-baseline` a file under its entry |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file or a baseline that is wrong, a `--base` that git can't compare with, or a list or a baseline that couldn't be written |
+| 2 | No answer: no root given, no `.rs` file or every one excluded, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file or a baseline that is wrong, a `--base` that git can't compare with, or a list or a baseline that couldn't be written |
 
 ## License
 
