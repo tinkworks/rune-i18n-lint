@@ -6,6 +6,7 @@ use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Text, Tre
 use syn::Expr;
 
 use crate::config::Words;
+use crate::macros::Macros;
 use crate::methods::OwnMethods;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
@@ -94,6 +95,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
+    let macros = Macros::of(tree);
     let own = OwnMethods::of(tree, words, |chain| text_calls(tree, words, chain).flat_map(|(name, _, args)| text_args(name, args)));
     for chain in &tree.chains {
         for (builder, method, all) in text_calls(tree, words, chain) {
@@ -107,7 +109,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
                 continue;
             }
             for (_, arg) in own.iter().flat_map(|text| all.iter().enumerate().filter(|(at, _)| !text.contains(at))) {
-                for l in not_shown(tree, builder, arg) {
+                for l in not_shown(tree, &macros, builder, arg) {
                     literals.entry(key(&l.place)).or_insert(l);
                 }
             }
@@ -118,7 +120,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(roles::of);
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());
@@ -167,9 +169,9 @@ fn literal(builder: &str, method: bool, s: &Text, role: Role) -> Literal {
 
 /// The literals in `arg`, given to a parameter of the app's own method `.name()` that isn't seen to reach a text builder. What
 /// would be text isn't followed; a key stays one.
-fn not_shown<'t>(tree: &Tree, name: &'t str, arg: &'t Arg) -> impl Iterator<Item = Literal> + use<'t> {
+fn not_shown<'t>(tree: &Tree, macros: &Macros, name: &'t str, arg: &'t Arg) -> impl Iterator<Item = Literal> + use<'t> {
     let parsed: Option<Expr> = if arg.strings.is_empty() { None } else { syn::parse_str(tree.text(&arg.place)).ok() };
-    let found = parsed.as_ref().map(roles::of);
+    let found = parsed.as_ref().map(|e| roles::of(e, macros));
     arg.strings.iter().map(move |s| {
         let role = match role(arg, found.as_deref(), s) {
             Role::Text { .. } => Role::not_followed(format!("given to the app's own `.{name}()`, not seen to reach a text builder there")),
@@ -381,6 +383,12 @@ mod tests {
         let roles: Vec<(&str, &Role)> = l.literals.iter().map(|l| (l.value.as_str(), &l.role)).collect();
         assert!(matches!(roles[..], [("row-{:02}", Role::NotFollowed(_)), ("dark", Role::Key)]), "{roles:?}");
         assert_eq!((l.by_hand.len(), l.not_read.len(), l.calls), (0, 0, 0));
+        // Also one given through the app's own macro.
+        let (_, l) = listing(concat!(
+            "macro_rules! tr { ($key:literal) => { I18N.text(Key::named(KEYS, $key)) }; }\n",
+            "impl Form { fn label(&mut self, id: &str, title: String) {} }\nfn v(f: &mut Form) { f.label(ID, tr!(\"dark\")); }",
+        ));
+        assert_eq!(l.literals.iter().map(|l| &l.role).collect::<Vec<_>>(), [&Role::Key]);
     }
 
     /// A helper that is named as a builder is one all the same: what it is given isn't followed yet (#19).
