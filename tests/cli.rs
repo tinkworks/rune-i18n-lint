@@ -184,6 +184,28 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
     );
 }
 
+/// The app's own `.label(id, title)`: Rune's takes one argument, so the id isn't text. `--not-read` still names it.
+#[test]
+fn an_id_given_to_a_method_of_the_app_is_not_text() {
+    let root = "tests/fixtures/own_method";
+    let out = run(&[root]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{root}/src/settings.rs:24:29: untranslated-text: \"Settings\" given to text() is written in the code, not taken from a catalog\n"
+        )
+    );
+    assert!(stderr(&out).contains("not read: 1 literals given to code that isn't followed, 0 arguments"), "{}", stderr(&out));
+    let listed = run(&[root, "--not-read"]);
+    assert_eq!(
+        stdout(&listed),
+        format!(
+            "{root}/src/settings.rs:20:13: label: \"dark-mode\": given to the app's own `.label()`, not seen to reach a text builder there\n"
+        )
+    );
+}
+
 /// `line:column: rule` for each finding in a fixture, and the exit code.
 fn found(fixture: &str) -> (Vec<String>, Option<i32>) {
     let root = format!("tests/fixtures/{fixture}");

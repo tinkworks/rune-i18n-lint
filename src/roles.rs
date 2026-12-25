@@ -46,6 +46,19 @@ pub(crate) fn of(argument: &Expr) -> Vec<(usize, Role)> {
     roles.0
 }
 
+/// The variable whose text `e` is, as it is or in another type: `s`, `&s`, `s.into()`, `String::from(s)`.
+pub(crate) fn variable(e: &Expr) -> Option<&syn::Ident> {
+    match e {
+        Expr::Path(p) => p.path.get_ident(),
+        Expr::Paren(p) => variable(&p.expr),
+        Expr::Group(g) => variable(&g.expr),
+        Expr::Reference(r) if r.mutability.is_none() => variable(&r.expr),
+        Expr::MethodCall(m) if m.args.is_empty() && KEEP_RECEIVER.iter().any(|k| m.method == k) => variable(&m.receiver),
+        Expr::Call(c) if c.args.len() == 1 && KEEP.iter().any(|k| ends_with(&path(c), k)) => variable(c.args.first()?),
+        _ => None,
+    }
+}
+
 struct Roles(Vec<(usize, Role)>);
 
 impl Roles {
@@ -245,6 +258,17 @@ mod tests {
             roles(r#"{ let x = "Held"; "Shown" }"#),
             [("Held".into(), Role::not_followed("in a statement of a block")), ("Shown".into(), TEXT)]
         );
+    }
+
+    #[test]
+    fn a_variable_in_another_type_is_the_same_text() {
+        let named = |source: &str| variable(&syn::parse_str(source).expect("it parses")).map(ToString::to_string);
+        for source in ["s", "&s", "(s)", "s.into()", "s.clone().to_string()", "String::from(s)", "std::borrow::Cow::Borrowed(&s)"] {
+            assert_eq!(named(source).as_deref(), Some("s"), "{source}");
+        }
+        for source in ["s.trim()", "&mut s", "a.s", "a::s", "t(s)", "s.into().trim()", "s + x", "\"s\"", "s.unwrap_or(x)"] {
+            assert_eq!(named(source), None, "{source}");
+        }
     }
 
     #[test]

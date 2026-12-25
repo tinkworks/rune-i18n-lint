@@ -40,6 +40,8 @@ What `untranslated-text` passes over, each counted in the summary:
 - a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
   macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what
   it was given to;
+- a literal given to a method of the app that only shares its name with Rune's, `form.label("dark-mode", DARK_MODE)`, for a
+  parameter that isn't seen to reach a text builder (see below). `--not-read` lists it too;
 - code only compiled for tests.
 
 The text of an argument is its value: the literal itself, each branch of an `if` or a `match`, the last expression of a
@@ -99,8 +101,16 @@ What happens to a literal:
 | in `format!` or another macro whose arguments are expressions | listed, with the macro's name; the argument counts as not read in part |
 | in a constant or a variable: `text(SAVE)` | not listed; the argument counts as not read (tinkworks/rune-a11y-lint#18) |
 | given to a helper that passes it to `text`: `t("Save")` | not listed; `text(s)` in the helper counts as not read (#19) |
+| given to the app's own `.label(id, title)` | listed; text only for a parameter that reaches a text builder there, see below |
 | in a macro whose arguments aren't expressions | not read; stderr names the macro |
 | in code only compiled for tests (`#[cfg(test)]`) | not listed; counted |
+
+A method is known by its name, whatever it is called on: `Button::new("id").label("Save")` is text. But Rune's `.label()`,
+`.help()` and `.description()` take one argument and its `.placeholder()` two. A call with more, when the app has a method of
+that name with as many parameters outside its tests, is read as one to that method. What it is given is then text only for a
+parameter that the method passes to a text builder, as it is or in another type (`text(title.into())`); not when it
+changes it first, keeps it in a field, or passes it to a helper. Of several such methods, one that does is enough. A name that only
+`--config` gives has no known number of arguments, so this isn't done for it.
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and
@@ -125,7 +135,7 @@ A change that touches no `.rs` file and no catalog under the root adds nothing: 
 `.rs` file is exit code 2.
 
 What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
-change doesn't touch, is taken for Rune's. Files that git ignores are never part of a change.
+change doesn't touch, is taken for Rune's, and so is a method `.label(id, title)` of the app's own in such a file. Files that git ignores are never part of a change.
 
 On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
 right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
