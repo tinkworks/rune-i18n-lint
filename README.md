@@ -2,7 +2,7 @@
 
 Finds translation mistakes in [Rune](https://github.com/anomalyco/rune) views from their source, without building the app.
 
-**Status:** the first rule, `untranslated-text`. The plan is in [AGENTS.md](AGENTS.md).
+**Status:** `untranslated-text`, and three rules on the catalogs. The plan is in [AGENTS.md](AGENTS.md).
 
 ## Use
 
@@ -18,6 +18,9 @@ from a catalog`. A summary goes to stderr: the findings, what wasn't checked and
 | Rule | Finds |
 | --- | --- |
 | `untranslated-text` | a string literal with a letter in it, of any script, given to a text builder: `text`, `.label()`, `.help()`, `.placeholder()`, `.description()` |
+| `placeholder-mismatch` | a `{{name}}` in a translation that the source message lacks, or the reverse |
+| `missing-key` | a key a language has no message for, said once at the source's message; a key only a translation has |
+| `unused-key` | a key no string in the code names |
 
 What `untranslated-text` passes over, each counted in the summary:
 
@@ -42,6 +45,21 @@ block, the template of `format!` or `format_args!` and what is put into it, the 
 A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the literal's line or in the comment lines right
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
 rule that exists, is a finding of its own, named `i18n-ok`.
+
+The last three rules read the `rune-i18n` catalogs under the root: each directory with a `locales.json`, in the layers and
+languages that lists, the first of which is the source. So name the directory that holds both the catalog and all the code
+that uses it. Without a catalog there, the summary says that none was checked. What they pass over:
+
+- whether a message is valid ICU: Rune's codegen checks that. A message with an ICU argument that has a type
+  (`{n, plural, …}`), or whose source has one, isn't compared, and is counted; an ICU `{name}` is never compared;
+- a key that a variant of a language lacks and the language itself has: Rune shows `de`'s message in `de-AT`;
+- the forms of a plural (`items.one`, `items.few`): each language has its own, so only `items.other` must be there. Any form
+  may have `{{count}}`, and any but `other` may leave it out;
+- a key the code names in any string literal, in a macro (`tr!("inbox.title")`) or a test too, or puts together behind a
+  literal that ends at a separator: `format!("status.{s}")` uses every `status.` key. A key put together otherwise
+  (`format!("{group}.{name}")`), or named without a string (`tr!(inbox.title)`), is a finding all the same.
+
+No comment silences these three: JSON has none.
 
 `--strings` lists one literal a line, in the order of the files' paths and then as written:
 `src/ui.rs:14:16: label: "Save"`. A literal that is an argument of a macro says so:
@@ -83,16 +101,16 @@ interface text. That is 2 %. A run takes 0.27 to 0.34 s over five runs: a releas
 ## What it will answer
 
 Rune has a translation library, `rune-i18n`: message catalogs, plurals, numbers, dates and lists for each language, and
-a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint reads the views' source, and
-will read the catalogs, so the same mistakes show before anything is built:
+a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint reads the views' source and the
+catalogs, so the same mistakes show before anything is built:
 
 - text a person reads, written in the code instead of a catalog: `text`, `.label()`, `.help()`, `.placeholder()`,
   `.description()` (built: `untranslated-text`);
 - a sentence glued together from pieces, which another language orders differently;
 - a plural chosen by hand (`if n == 1`);
 - a number, date or list formatted by hand;
-- a `{{name}}` in a translation that the source message doesn't have, or the other way round;
-- a key no code uses, and a key a language lacks.
+- a `{{name}}` in a translation that the source message doesn't have, or the other way round (built: `placeholder-mismatch`);
+- a key no code uses, and a key a language lacks (built: `unused-key`, `missing-key`).
 
 It won't say whether a translation is right, or whether it fits: the second needs the rendered app.
 
@@ -108,7 +126,7 @@ cargo build --release
 | --- | --- |
 | 0 | Every file it looks at (see above) was read and no rule found anything (`--strings`: the literals were listed, `--not-read`: what isn't read) |
 | 1 | At least one finding |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file that can't be read or parsed, which it names, or a list that couldn't be written |
+| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, or a list that couldn't be written |
 
 ## License
 

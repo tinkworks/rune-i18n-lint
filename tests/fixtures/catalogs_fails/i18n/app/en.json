@@ -1,0 +1,7 @@
+{
+  "inbox.title": "Inbox",
+  "inbox.from": "From {{name}}",
+  "inbox.empty": "Nothing here yet",
+  "inbox.invalid": "{n, plural, one {# message}",
+  "inbox.old": "Old inbox"
+}

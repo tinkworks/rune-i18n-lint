@@ -1,0 +1,6 @@
+{
+  "inbox.title": "Inbox",
+  "inbox.from": "From {{name}}",
+  "inbox.unread.one": "One unread message",
+  "inbox.unread.other": "{{count}} unread messages"
+}
