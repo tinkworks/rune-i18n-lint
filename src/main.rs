@@ -6,6 +6,7 @@ mod comments;
 mod config;
 mod helpers;
 mod json;
+mod macros;
 mod roles;
 mod rules;
 mod shapes;

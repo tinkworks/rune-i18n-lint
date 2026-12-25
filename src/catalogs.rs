@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenTree;
 use rune_a11y_lint::Tree;
 
 use crate::change::Change;
 use crate::json::{self, Json};
+use crate::macros;
 use crate::rules::{Finding, MISSING_KEY, PLACEHOLDER_MISMATCH, UNUSED_KEY};
 
 /// The file that makes a directory a catalog.
@@ -377,10 +378,7 @@ impl Named {
     fn of(tree: &Tree) -> Result<Named, String> {
         let mut named = Named::default();
         for file in &tree.files {
-            // A script's first line isn't Rust; `#![...]` is.
-            let script = file.text.starts_with("#!") && !file.text[2..].trim_start().starts_with('[');
-            let text = if script { file.text.split_once('\n').map_or("", |(_, rest)| rest) } else { &file.text };
-            let tokens: TokenStream = text.parse().map_err(|e| format!("{}: {e}", file.path.display()))?;
+            let tokens = macros::tokens(&file.text).map_err(|e| format!("{}: {e}", file.path.display()))?;
             let mut open = vec![tokens];
             while let Some(tokens) = open.pop() {
                 for t in tokens {

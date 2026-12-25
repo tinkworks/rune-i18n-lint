@@ -6,13 +6,15 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, Lit, Stmt, Token};
 
+use crate::macros::Macros;
+
 /// What a string literal is to the text it is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// The text a person reads, or a part of it. `template` when it is the first argument of `format!`, whose `{name}`
     /// isn't text.
     Text { template: bool },
-    /// A message's name in the catalog: `Key::named(KEYS, "save")`.
+    /// A message's name in the catalog: `Key::named(KEYS, "save")`, or `t!("save")` when the app's `t!` does that.
     Key,
     /// It decides which text: a pattern, a condition.
     Decides,
@@ -39,9 +41,10 @@ pub(crate) const FORMAT: &[&str] = &["format", "format_args"];
 /// Macros that join their arguments.
 pub(crate) const CONCAT: &[&str] = &["concat"];
 
-/// The role of every string literal in `argument`, by its first byte in the source it was parsed from.
-pub(crate) fn of(argument: &Expr) -> Vec<(usize, Role)> {
-    let mut roles = Roles(Vec::new());
+/// The role of every string literal in `argument`, by its first byte in the source it was parsed from. `macros` are the
+/// app's.
+pub(crate) fn of(argument: &Expr, macros: &Macros) -> Vec<(usize, Role)> {
+    let mut roles = Roles(Vec::new(), macros);
     roles.value(argument);
     roles.0
 }
@@ -59,9 +62,9 @@ pub(crate) fn variable(e: &Expr) -> Option<&syn::Ident> {
     }
 }
 
-struct Roles(Vec<(usize, Role)>);
+struct Roles<'m>(Vec<(usize, Role)>, &'m Macros);
 
-impl Roles {
+impl Roles<'_> {
     /// `e` is the text, or a part of it.
     fn value(&mut self, e: &Expr) {
         match e {
@@ -137,7 +140,7 @@ impl Roles {
             None
         };
         let Some(args) = args else {
-            self.tokens(m.tokens.clone(), &Role::not_followed(format!("given to `{name}!`")));
+            self.other_macro(m, &Role::not_followed(format!("given to `{name}!`")));
             return;
         };
         for (i, a) in args.iter().enumerate() {
@@ -156,6 +159,16 @@ impl Roles {
                 Expr::Assign(a) if format => self.value(&a.right),
                 _ => self.value(a),
             }
+        }
+    }
+
+    /// Every literal given to `m` has `role`, but the keys: `t!("save")`.
+    fn other_macro(&mut self, m: &syn::Macro, role: &Role) {
+        let before = self.0.len();
+        self.tokens(m.tokens.clone(), role);
+        let keys = self.1.keys(m);
+        for (_, role) in self.0.iter_mut().skip(before).filter(|(at, _)| keys.contains(at)) {
+            *role = Role::Key;
         }
     }
 
@@ -212,12 +225,12 @@ pub(crate) fn ends_with(path: &[String], with: &[&str]) -> bool {
 }
 
 /// Gives every literal it visits one role. A key stays a key: `i18n.text(Key::named(KEYS, "save"))`.
-struct All<'r> {
-    roles: &'r mut Roles,
+struct All<'r, 'm> {
+    roles: &'r mut Roles<'m>,
     role: &'r Role,
 }
 
-impl<'ast> Visit<'ast> for All<'_> {
+impl<'ast> Visit<'ast> for All<'_, '_> {
     fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
         self.roles.0.push((s.span().byte_range().start, self.role.clone()));
     }
@@ -232,7 +245,7 @@ impl<'ast> Visit<'ast> for All<'_> {
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        self.roles.tokens(m.tokens.clone(), self.role);
+        self.roles.other_macro(m, self.role);
         visit::visit_macro(self, m);
     }
 }
@@ -243,7 +256,7 @@ mod tests {
 
     /// Each literal of `source`, which has no `\"` in one, with its role.
     fn roles(source: &str) -> Vec<(String, Role)> {
-        let found = of(&syn::parse_str(source).expect("it parses"));
+        let found = of(&syn::parse_str(source).expect("it parses"), &Macros::default());
         found.into_iter().map(|(at, role)| (source[at + 1..].split('"').next().unwrap_or_default().to_string(), role)).collect()
     }
 

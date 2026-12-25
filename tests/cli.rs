@@ -168,21 +168,23 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
     let out = run(&["tests/fixtures/untranslated_text_passes"]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert_eq!(stdout(&out), "");
+    let at = "tests/fixtures/untranslated_text_passes/src/lib.rs";
+    let definitions = [9, 17].map(|line| format!("{at}:{line}:1: not read: the arguments of `macro_rules!` aren't expressions\n")).concat();
     assert_eq!(
         stderr(&out),
-        concat!(
-            "0 findings, 1 silenced, among 11 string literals from 12 text builder calls in 1 files\n",
-            "not checked: 3 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
-            "not read: 1 literals given to code that isn't followed, 7 arguments (6 of them in part), 0 macros\n",
-            "no catalog (`locales.json`) there: no key and no translation was checked\n",
-        )
+        definitions
+            + concat!(
+                "0 findings, 1 silenced, among 15 string literals from 16 text builder calls in 1 files\n",
+                "not checked: 6 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
+                "not read: 2 literals given to code that isn't followed, 11 arguments (10 of them in part), 2 macros\n",
+                "no catalog (`locales.json`) there: no key and no translation was checked\n",
+            )
     );
     let listed = run(&["tests/fixtures/untranslated_text_passes", "--not-read"]);
-    assert!(
-        stdout(&listed).contains("tests/fixtures/untranslated_text_passes/src/lib.rs:19:25: text: \"inbox.empty\": given to `tr!`\n"),
-        "{}",
-        stdout(&listed)
-    );
+    let listed = stdout(&listed);
+    let given: Vec<&str> = listed.lines().filter(|l| l.contains(": given to ")).collect();
+    let expected = [format!("{at}:35:25: text: \"inbox.empty\": given to `tr!`"), format!("{at}:36:27: text: \"Saved\": given to `loud!`")];
+    assert_eq!(given, expected);
 }
 
 /// `line:column: rule` for each finding in a fixture, and the exit code.

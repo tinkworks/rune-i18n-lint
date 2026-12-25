@@ -7,6 +7,7 @@ use syn::Expr;
 
 use crate::config::Words;
 use crate::helpers::Helpers;
+use crate::macros::Macros;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
 
@@ -98,6 +99,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     let mut listing = Listing::default();
     let given = tree.chains.iter().flat_map(|c| text_calls(tree, words, c).flat_map(move |(_, _, args)| args.iter().map(move |a| (c, a))));
     let helpers = Helpers::of(tree, whole, given);
+    let macros = Macros::of(tree);
     for chain in &tree.chains {
         let direct = text_calls(tree, words, chain).map(|(builder, method, args)| (builder, method, args.iter().collect()));
         for (builder, method, args) in helper_call(tree, words, &helpers, chain).into_iter().chain(direct) {
@@ -109,7 +111,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(roles::of);
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());

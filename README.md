@@ -31,16 +31,22 @@ What `untranslated-text` passes over, each counted in the summary:
 
 - a catalog key: the name given to `rune-i18n`'s `Key::named(KEYS, "inbox.title")` or `PluralKey::named(PLURALS, "items")`,
   wherever that call stands in the argument, except inside a macro it doesn't read (see below). It is known by that
-  call, not by how the literal looks;
+  call, not by how the literal looks. A literal given to a `macro_rules!` macro of the app that does nothing with it but
+  give it to one of these is a key too: `t!("inbox.title")`;
 - a literal that decides which text, and isn't it: a `match` pattern, a condition, a comparison. One inside code it doesn't
   follow (`tidy(if s.k == "a" { … })`) isn't counted;
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
   (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
 - a literal given to code it doesn't follow: a function or method in the argument (`text(tidy("Save"))`,
-  `names.get("save")`), a macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what
-  it was given to;
+  `names.get("save")`), a macro other than `format!`, `format_args!`, `concat!` and one that names a message
+  (`tr!("save")`), a closure. `--not-read` lists each with what it was given to;
 - code only compiled for tests.
+
+A macro of the app is known by its name. Its argument is a key only when that is sure: every rule that may take that many
+arguments, in every macro of that name under the root, must give it to `Key::named` or `PluralKey::named` as it is. So
+these aren't followed: a macro that passes the argument to another macro of the app, an argument in a repetition
+(`$($key:literal),*`), a macro of another crate, and with `--base` one in a file the change doesn't touch.
 
 The text of an argument is its value: the literal itself, each branch of an `if` or a `match`, the last expression of a
 block, the template of `format!` or `format_args!` and what is put into it, the parts of `concat!` and of `+`, and what
