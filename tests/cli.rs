@@ -187,6 +187,28 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
     assert_eq!(given, expected);
 }
 
+/// The app's own `.label(id, title)`: Rune's takes one argument, so the id isn't text. `--not-read` still names it.
+#[test]
+fn an_id_given_to_a_method_of_the_app_is_not_text() {
+    let root = "tests/fixtures/own_method";
+    let out = run(&[root]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{root}/src/settings.rs:24:29: untranslated-text: \"Settings\" given to text() is written in the code, not taken from a catalog\n"
+        )
+    );
+    assert!(stderr(&out).contains("not read: 1 literals given to code that isn't followed, 0 arguments"), "{}", stderr(&out));
+    let listed = run(&[root, "--not-read"]);
+    assert_eq!(
+        stdout(&listed),
+        format!(
+            "{root}/src/settings.rs:20:13: label: \"dark-mode\": given to the app's own `.label()`, not seen to reach a text builder there\n"
+        )
+    );
+}
+
 /// `line:column: rule` for each finding in a fixture, and the exit code.
 fn found(fixture: &str) -> (Vec<String>, Option<i32>) {
     let root = format!("tests/fixtures/{fixture}");
@@ -567,4 +589,210 @@ fn base_reports_what_is_new_in_a_catalog() {
     let (code, out, err) = repo.since("HEAD");
     let missing = |at: &str, key: &str| format!("app/{at}: missing-key: \"{key}\" has no message in de\n");
     assert_eq!((code, out), (Some(1), missing("i18n/ui/en.json:3:1", "a") + &missing("more/ui/en.json:1:2", "m")), "{err}");
+}
+
+const TOOLBAR: &str =
+    "use rune::{El, row, text};\n\npub fn toolbar() -> El {\n    row().child(text(\"Add\")).child(text(\"Clear done\"))\n}\n";
+const FOOTER: &str = "use rune::{El, text};\n\npub fn footer() -> El { text(\"3 left\") }\n";
+
+/// The app of the baseline tests: two old findings in `src/toolbar.rs`, one in `src/footer.rs`, and their baseline.
+fn app_with_baseline(name: &str) -> Repo {
+    let repo = Repo(empty_dir(name));
+    let baseline = "{ \"src/footer.rs\": 1, \"src/toolbar.rs\": 2 }";
+    repo.write(&[("app/src/toolbar.rs", TOOLBAR), ("app/src/footer.rs", FOOTER), ("b.json", baseline)]);
+    repo
+}
+
+#[test]
+fn a_baseline_accepts_old_findings_and_fails_a_file_with_more() {
+    let repo = app_with_baseline("baseline");
+    let check = || repo.lint(&["app", "--baseline", "b.json"]);
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("3 findings, ") && err.contains("b.json: 3 findings within the baseline, 0 new"), "{err}");
+
+    // One that moved in its file.
+    let moved = TOOLBAR.replace(".child(text(\"Clear done\"))", "") + "fn clear() -> El { text(\"Clear done\") }\n";
+    repo.write(&[("app/src/toolbar.rs", &moved)]);
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+
+    repo.write(&[("app/src/footer.rs", &(FOOTER.to_string() + "fn undo() -> El { text(\"Undo\") }\n"))]);
+    let (code, out, err) = check();
+    assert_eq!((code, out), (Some(1), finding("footer.rs:3:30", "3 left") + &finding("footer.rs:4:24", "Undo")), "{err}");
+    assert!(err.contains("src/footer.rs: 2 over the baseline of 1\n"), "{err}");
+    assert!(err.contains("3 findings within the baseline, 1 new"), "{err}");
+}
+
+#[test]
+fn a_file_under_its_baseline_passes_unless_it_is_strict() {
+    let repo = app_with_baseline("baseline-under");
+    repo.write(&[("app/src/toolbar.rs", &TOOLBAR.replace(".child(text(\"Clear done\"))", ""))]);
+    let said = "src/toolbar.rs: 1 under the baseline of 2: lower it\n";
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains(said), "{err}");
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json", "--strict-baseline"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains(said), "{err}");
+}
+
+#[test]
+fn a_written_baseline_is_sorted_and_accepts_the_code_as_it_is() {
+    let repo = app_with_baseline("baseline-write");
+    repo.write(&[("app/src/clean.rs", "use rune::{El, text};\nfn v() -> El { text(\"→\") }\n")]);
+    let (code, out, err) = repo.lint(&["app", "--write-baseline", "new.json"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("new.json: 3 untranslated-text findings in 2 files"), "{err}");
+    let written = std::fs::read_to_string(repo.0.join("new.json")).expect("read");
+    assert_eq!(written, "{\n  \"src/footer.rs\": 1,\n  \"src/toolbar.rs\": 2\n}\n");
+    let (code, _, err) = repo.lint(&["app", "--baseline", "new.json", "--strict-baseline"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A baseline counts `untranslated-text` alone: what another rule finds is neither accepted nor hidden.
+#[test]
+fn a_baseline_does_not_accept_other_rules() {
+    let repo = app_with_baseline("baseline-rules");
+    let plural = "use rune::{El, text};\nfn v(n: u32) -> El { text(if n == 1 { \"item\" } else { \"items\" }) }\n";
+    repo.write(&[("app/src/plural.rs", plural)]);
+    let (code, _, err) = repo.lint(&["app", "--write-baseline", "b.json"]);
+    assert!(code == Some(0) && err.contains("1 findings of other rules aren't in it"), "{err}");
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json"]);
+    assert!(code == Some(1) && out.lines().count() == 1 && out.contains(": hand-plural: "), "{out}{err}");
+    assert!(err.contains("5 findings within the baseline, 1 new"), "{err}");
+}
+
+/// The path is from the config's directory. `--baseline` goes before it, and `--base` and the lists don't read it.
+#[test]
+fn a_config_names_the_baseline() {
+    let repo = app_with_baseline("baseline-config");
+    repo.write(&[("ci/lint.toml", "baseline = \"old.json\"\n"), ("ci/old.json", "{ \"src/footer.rs\": 1, \"src/toolbar.rs\": 3 }")]);
+    let lint = |more: &[&str]| repo.lint(&[&["app", "--config", "ci/lint.toml"], more].concat());
+    let (code, _, err) = lint(&[]);
+    assert!(code == Some(0) && err.contains("src/toolbar.rs: 2 under the baseline of 3"), "{err}");
+    let (code, _, err) = lint(&["--strict-baseline"]);
+    assert_eq!(code, Some(1), "{err}");
+    let (code, _, err) = lint(&["--strict-baseline", "--baseline", "b.json"]);
+    assert_eq!(code, Some(0), "{err}");
+    std::fs::remove_file(repo.0.join("ci/old.json")).expect("remove");
+    let (code, _, err) = lint(&["--strings"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = lint(&["--write-baseline", "ci/old.json"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn a_baseline_without_an_answer_says_why() {
+    let repo = app_with_baseline("baseline-wrong");
+    repo.write(&[("bad.json", "{\n  \"src/a.rs\": \"2\"\n}")]);
+    for (args, why) in [
+        (&["app", "--baseline", "gone.json"][..], "gone.json: "),
+        (&["app", "--baseline", "bad.json"], "bad.json:2:3: \"src/a.rs\" needs a count"),
+        (&["app", "--strict-baseline"], "--strict-baseline: no baseline"),
+        (&["app/src/footer.rs", "--baseline", "b.json"], "a baseline has the paths under a directory"),
+        (&["app", "--write-baseline", "gone/b.json"], "gone/b.json: "),
+    ] {
+        let (code, out, err) = repo.lint(args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains(why) && err.contains("nothing was checked"), "{args:?}: {err}");
+    }
+    let (code, _, err) = repo.lint(&["app", "--baseline", "b.json", "--base", "HEAD"]);
+    assert!(code == Some(2) && err.contains("cannot be used with"), "{err}");
+    // Nothing checked is nothing to store.
+    repo.write(&[("empty/a.txt", "")]);
+    let (code, _, err) = repo.lint(&["empty", "--write-baseline", "none.json"]);
+    assert!(code == Some(2) && !repo.0.join("none.json").exists(), "{err}");
+}
+
+/// A gallery and a debug panel are never shipped: only `"Photos"` is text a user of the app sees.
+#[test]
+fn excluded_files_are_not_read_and_are_counted() {
+    let args = ["tests/fixtures/never_shipped", "--config", "tests/fixtures/never_shipped.toml"];
+    let photos = "tests/fixtures/never_shipped/src/lib.rs:9:29: untranslated-text: \"Photos\" given to text() is written in the code, not taken from a catalog\n";
+    let out = run(&args);
+    assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), photos), "{}", stderr(&out));
+    let why = stderr(&out);
+    assert!(why.contains("in 1 files\n") && why.contains("2 files excluded, by the globs that --config names\n"), "{why}");
+    let out = run(&[&args[..], &["--strings"]].concat());
+    assert_eq!((out.status.code(), stdout(&out).lines().count()), (Some(0), 1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("2 files excluded"), "{}", stderr(&out));
+    // Without the config, all four.
+    assert_eq!(stdout(&run(&args[..1])).lines().count(), 4);
+    // A file that is asked for is read.
+    let out = run(&["tests/fixtures/never_shipped/src/debug_panel.rs", args[1], args[2]]);
+    assert_eq!((out.status.code(), stdout(&out).lines().count()), (Some(1), 1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`exclude` leaves nothing out here"), "{}", stderr(&out));
+}
+
+/// The gallery of `never_shipped`, with a mark for the whole file.
+#[test]
+fn a_mark_for_a_file_silences_each_text_in_it() {
+    let gallery = include_str!("fixtures/never_shipped/src/gallery/mod.rs");
+    let repo = Repo(empty_dir("file-mark"));
+    let lib = include_str!("fixtures/never_shipped/src/lib.rs");
+    for marked in [
+        format!("//! i18n-ok(untranslated-text): a development gallery, never translated\n{gallery}"),
+        gallery.replace("use rune", "// i18n-ok-file(untranslated-text): a development gallery, never translated\nuse rune"),
+    ] {
+        repo.write(&[("app/src/lib.rs", lib), ("app/src/gallery/mod.rs", &marked)]);
+        let (code, out, err) = repo.lint(&["app"]);
+        assert_eq!((code, out), (Some(1), finding("lib.rs:9:29", "Photos")), "{err}");
+        assert!(err.starts_with("1 findings, 2 silenced, "), "{err}");
+    }
+}
+
+/// Files that a glob matches may not parse, and a broken one that none matches is named with the root.
+#[test]
+fn an_excluded_file_is_not_parsed_and_a_glob_that_matches_nothing_is_a_finding() {
+    let repo = Repo(empty_dir("exclude"));
+    let ok = view("        .child(text(\"→\"))");
+    let manifest = r#"{ "layers": ["ui"], "locales": [{ "id": "en" }] }"#;
+    repo.write(&[
+        ("app/src/ui.rs", &ok),
+        ("app/examples/a/demo.rs", "fn {"),
+        ("app/examples/i18n/locales.json", manifest),
+        ("lint.toml", "exclude = [\n  \"examples/**\",\n  \"src/old/**\",\n]\n"),
+    ]);
+    let lint = || repo.lint(&["app", "--config", "lint.toml"]);
+    let (code, out, err) = lint();
+    let unmatched = "lint.toml:3:3: exclude: \"src/old/**\" matches no .rs file and no catalog under app: correct or remove it\n";
+    assert_eq!((code, out.as_str()), (Some(1), unmatched), "{err}");
+    // The catalog there has no message, which is no answer when it is read.
+    assert!(err.contains("2 files excluded") && err.contains("no catalog"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\"examples/**\"]")]);
+    let (code, out, err) = lint();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+
+    repo.write(&[("app/src/broken.rs", "fn {")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("app/src/broken.rs:1:") && !err.contains("demo.rs"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\"**\"]")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("app: every .rs file is excluded"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\n\"examples/\"]")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("lint.toml:2: \"examples/\" names no file"), "{err}");
+}
+
+#[test]
+fn base_leaves_excluded_files_out_on_both_sides() {
+    let old = view("        .child(text(\"Old\"))");
+    let config = "exclude = [\"src/gallery/**\", \"gone/**\"]";
+    let repo = Repo::new("base-exclude", &[("app/src/ui.rs", &old), ("app/src/gallery/a.rs", &old), ("lint.toml", config)]);
+    let since = || repo.lint(&["app", "--base", "HEAD", "--config", "lint.toml"]);
+    repo.write(&[("app/src/gallery/a.rs", &view("        .child(text(\"New\"))")), ("app/src/gallery/b.rs", "fn {")]);
+    let (code, out, err) = since();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("no catalog there that isn't excluded changed since") && err.contains("2 files excluded"), "{err}");
+
+    // Text that leaves the gallery is new: it wasn't checked there.
+    repo.write(&[("app/src/moved.rs", &old)]);
+    let (code, out, err) = since();
+    assert_eq!((code, out), (Some(1), finding("moved.rs:4:21", "Old")), "{err}");
+    assert!(err.contains("2 files excluded") && err.contains("not checked with --base: whether each glob"), "{err}");
+
+    repo.write(&[("lint.toml", "exclude = [\"**\"]")]);
+    let (code, _, err) = since();
+    assert!(code == Some(2) && err.contains("app: every .rs file is excluded"), "{err}");
 }

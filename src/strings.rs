@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
+use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Text, Tree};
 use syn::Expr;
 
 use crate::config::Words;
 use crate::helpers::Helpers;
 use crate::lookups;
 use crate::macros::Macros;
+use crate::methods::OwnMethods;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
 
@@ -101,14 +102,31 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     let mut deciding = BTreeSet::new();
     let mut from_catalog = BTreeSet::new();
     let mut listing = Listing::default();
-    let given = tree.chains.iter().flat_map(|c| text_calls(tree, words, c).flat_map(move |(_, _, args)| args.iter().map(move |a| (c, a))));
+    let own = OwnMethods::of(tree, words);
+    let given = tree
+        .chains
+        .iter()
+        .flat_map(|c| text_calls(tree, words, c).flat_map(|(name, method, all)| shown(&own, name, method, all)).map(move |arg| (c, arg)));
     let helpers = Helpers::of(tree, whole, given);
     let macros = Macros::of(tree);
     for chain in &tree.chains {
-        let direct = text_calls(tree, words, chain).map(|(builder, method, args)| (builder, method, args.iter().collect()));
-        for (builder, method, args) in helper_call(tree, words, &helpers, chain).into_iter().chain(direct) {
+        let direct = text_calls(tree, words, chain).map(|(builder, method, all)| {
+            let shown = shown(&own, builder, method, all);
+            (builder, method, all, shown)
+        });
+        let helper = helper_call(tree, words, &helpers, chain).map(|(builder, method, args)| (builder, method, &[][..], args));
+        for (builder, method, all, args) in helper.into_iter().chain(direct) {
+            let own = if method { own.text(builder, all.len()) } else { None };
             if chain.test {
                 listing.in_tests += args.iter().map(|a| a.strings.len()).sum::<usize>();
+                continue;
+            }
+            for (_, arg) in own.iter().flat_map(|text| all.iter().enumerate().filter(|(at, _)| !text.contains(at))) {
+                for l in not_shown(tree, &macros, words, builder, arg) {
+                    literals.entry(key(&l.place)).or_insert(l);
+                }
+            }
+            if own.is_some_and(BTreeSet::is_empty) {
                 continue;
             }
             listing.calls += 1;
@@ -126,24 +144,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
                     deciding.insert((arg.place.file, arg.place.bytes.start + at));
                 }
                 for s in &arg.strings {
-                    let role = match (&arg.kind, &found) {
-                        (ArgKind::Text(_), _) => Role::Text { template: false },
-                        (_, None) => Role::not_followed("in an argument that doesn't parse alone"),
-                        (_, Some(found)) => {
-                            let at = s.place.bytes.start.checked_sub(arg.place.bytes.start);
-                            let role = found.iter().find(|(start, _)| Some(*start) == at).map(|(_, r)| r.clone());
-                            role.unwrap_or_else(|| Role::not_followed("not found when its argument was read again"))
-                        }
-                    };
-                    let literal = Literal {
-                        place: s.place.clone(),
-                        builder: builder.to_string(),
-                        method,
-                        value: s.value.clone(),
-                        in_macro: s.in_macro.clone(),
-                        role,
-                    };
-                    literals.entry(key(&s.place)).or_insert(literal);
+                    literals.entry(key(&s.place)).or_insert(literal(builder, method, s, role(arg, found.as_deref(), s)));
                 }
                 if parsed.as_ref().is_some_and(|e| lookups::gives(e, &words.lookups)) {
                     from_catalog.insert(key(&arg.place));
@@ -168,6 +169,37 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     listing
 }
 
+/// What `s`, a literal in `arg`, is, when `found` has the roles of all in it, or is `None` for one that doesn't parse alone.
+fn role(arg: &Arg, found: Option<&[(usize, Role)]>, s: &Text) -> Role {
+    match (&arg.kind, found) {
+        (ArgKind::Text(_), _) => Role::Text { template: false },
+        (_, None) => Role::not_followed("in an argument that doesn't parse alone"),
+        (_, Some(found)) => {
+            let at = s.place.bytes.start.checked_sub(arg.place.bytes.start);
+            let role = found.iter().find(|(start, _)| Some(*start) == at).map(|(_, r)| r.clone());
+            role.unwrap_or_else(|| Role::not_followed("not found when its argument was read again"))
+        }
+    }
+}
+
+fn literal(builder: &str, method: bool, s: &Text, role: Role) -> Literal {
+    Literal { place: s.place.clone(), builder: builder.to_string(), method, value: s.value.clone(), in_macro: s.in_macro.clone(), role }
+}
+
+/// The literals in `arg`, given to a parameter of the app's own method `.name()` that isn't seen to reach a text builder. What
+/// would be text isn't followed; a key stays one.
+fn not_shown<'t>(tree: &Tree, macros: &Macros, words: &Words, name: &'t str, arg: &'t Arg) -> impl Iterator<Item = Literal> + use<'t> {
+    let parsed: Option<Expr> = if arg.strings.is_empty() { None } else { syn::parse_str(tree.text(&arg.place)).ok() };
+    let found = parsed.as_ref().map(|e| roles::of(e, macros, &words.lookups));
+    arg.strings.iter().map(move |s| {
+        let role = match role(arg, found.as_deref(), s) {
+            Role::Text { .. } => Role::not_followed(format!("given to the app's own `.{name}()`, not seen to reach a text builder there")),
+            other => other,
+        };
+        literal(name, true, s, role)
+    })
+}
+
 /// `source` with each run of white space as one space, and at most 60 characters of it.
 pub(crate) fn on_one_line(source: &str) -> String {
     let line = source.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -186,8 +218,8 @@ fn position(place: &Place, source: &str, at: usize) -> (usize, usize) {
     }
 }
 
-/// The calls of `chain` that are text builders, each with whether it is a method and the arguments that may be text.
-fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator<Item = (&'t str, bool, &'t [Arg])> {
+/// The calls of `chain` named as text builders, each with whether it is a method and all its arguments.
+pub(crate) fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator<Item = (&'t str, bool, &'t [Arg])> {
     let start = match &chain.start {
         Start::Builder { name, args } if words.is_builder(name) => Some((name.as_str(), false, args.as_slice())),
         // The reader knows a method by its name alone. When the app has a method `label` that returns an element, a chain
@@ -198,9 +230,22 @@ fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator
         _ => None,
     };
     let calls = chain.calls.iter().filter(|c| words.is_method(&c.name)).map(|c| (c.name.as_str(), true, c.args.as_slice()));
-    let text = |name: &str, args: &'t [Arg]| if ONLY_TEXT.contains(&name) { args } else { args.get(..1).unwrap_or(args) };
     let calls: Vec<_> = calls.collect();
-    start.into_iter().chain(calls).map(move |(name, method, args)| (name, method, text(name, args)))
+    start.into_iter().chain(calls)
+}
+
+/// Those of `args`, given to Rune's text builder `name`, that may be text.
+pub(crate) fn text_args<'t>(name: &str, args: &'t [Arg]) -> &'t [Arg] {
+    if ONLY_TEXT.contains(&name) { args } else { args.get(..1).unwrap_or(args) }
+}
+
+/// Those of `all`, the arguments of a call that [`text_calls`] gives, that may be text: of the app's own method, the ones
+/// that it shows.
+fn shown<'t>(own: &OwnMethods, name: &str, method: bool, all: &'t [Arg]) -> Vec<&'t Arg> {
+    match own.text(name, all.len()).filter(|_| method) {
+        Some(text) => text.iter().filter_map(|at| all.get(*at)).collect(),
+        None => text_args(name, all).iter().collect(),
+    }
 }
 
 /// The call that `chain` starts with, when it is to a function of the app that passes a parameter to a text builder: as
@@ -327,6 +372,85 @@ mod tests {
         assert_eq!(l.calls, 2);
     }
 
+    /// Each literal of `calls`, on an app's form with `method`, with whether it is text.
+    fn given_to_own(method: &str, calls: &str) -> Vec<(String, bool)> {
+        let text = format!("use rune::{{El, row, text}};\nimpl Form {{ {method} }}\nfn v(f: &mut Form) {{ {calls} }}");
+        let (_, l) = listing(&text);
+        l.literals.iter().map(|l| (l.value.clone(), matches!(l.role, Role::Text { .. }))).collect()
+    }
+
+    #[test]
+    fn a_method_of_the_app_with_more_parameters_is_followed_to_a_text_builder() {
+        let call = "f.label(\"dark-mode\", \"Dark mode\");";
+        let is = |id: bool, title: bool| vec![("dark-mode".to_string(), id), ("Dark mode".to_string(), title)];
+        for body in ["self.add(text(title).key(id));", "let title = title.into(); self.add(row().label(title));", "self.add(text(&title));"]
+        {
+            let method = format!("fn label(&mut self, id: &str, title: &str) {{ {body} }}");
+            assert_eq!(given_to_own(&method, call), is(false, true), "{body}");
+        }
+        // Kept for later, or changed: not followed.
+        for body in ["self.title = title;", "self.add(text(title.trim()));", "let title = title.trim(); self.add(text(title));"] {
+            let method = format!("fn label(&mut self, id: &str, title: &str) {{ {body} }}");
+            assert_eq!(given_to_own(&method, call), is(false, false), "{body}");
+        }
+        // The method may return an element, and then a chain begins with it.
+        let element = "fn label(&self, id: &str, title: &str) -> El { row().key(id).child(text(title)) }";
+        assert_eq!(given_to_own(element, call), is(false, true));
+    }
+
+    /// A call inside a method is read as any other: `.label(id, title)` there is to the app's method, not to Rune's.
+    #[test]
+    fn a_method_that_forwards_to_one_of_the_app_shows_nothing_by_it() {
+        let label = "fn label(&mut self, id: &str, title: Key) { self.form.label(id, title); }";
+        assert_eq!(given_to_own(label, "f.label(\"dark\", DARK);"), [("dark".into(), false)]);
+        let both =
+            "fn label(&mut self, id: &str, title: Key) {}\nfn description(&mut self, id: &str, title: Key) { self.label(id, title); }";
+        assert_eq!(given_to_own(both, "f.description(\"dark\", DARK);"), [("dark".into(), false)]);
+        // What it also gives to a text builder is text, and so is what it gives to Rune's own `.label()`.
+        let shows = "fn label(&mut self, id: &str, title: &str) { self.form.label(id, title); self.add(row().label(title)); }";
+        assert_eq!(given_to_own(shows, "f.label(\"dark\", \"Dark\");"), [("dark".into(), false), ("Dark".into(), true)]);
+    }
+
+    /// Rune's own `.label()` takes one argument and `.placeholder()` two, and a method with another number isn't the one called.
+    #[test]
+    fn only_a_call_with_the_methods_own_number_of_arguments_is_to_it() {
+        let label = "fn label(&mut self, id: &str, title: Key) {}";
+        assert_eq!(given_to_own(label, "f.label(\"Save\");"), [("Save".into(), true)]);
+        assert_eq!(given_to_own(label, "f.label(\"a\", \"b\", \"c\");"), ["a", "b", "c"].map(|s| (s.to_string(), true)));
+        let two = "fn placeholder(&mut self, id: &str, color: Color) {}";
+        assert_eq!(given_to_own(two, "f.placeholder(\"Find\", FAINT);"), [("Find".into(), true)]);
+        let three = "fn placeholder(&mut self, id: &str, title: Key, color: Color) {}";
+        assert_eq!(given_to_own(three, "f.placeholder(\"find\", FIND, FAINT);"), [("find".into(), false)]);
+        // A function isn't called with a `.`, and one only in tests isn't called here.
+        assert_eq!(given_to_own("fn label(id: &str, title: Key) {}", "f.label(\"a\", K);"), [("a".into(), true)]);
+        assert_eq!(given_to_own("#[cfg(test)] fn label(&self, id: &str, title: Key) {}", "f.label(\"a\", K);"), [("a".into(), true)]);
+    }
+
+    /// A key stays a key, what is done by hand isn't known to be text, and a call that shows nothing is no text builder's.
+    #[test]
+    fn what_an_own_method_is_given_and_does_not_show_is_only_counted() {
+        let (_, l) = listing(concat!(
+            "impl Form { fn label(&mut self, id: String, title: Key) {} }\n",
+            "fn v(f: &mut Form) { f.label(format!(\"row-{:02}\", n), Key::named(KEYS, \"dark\")); }",
+        ));
+        let roles: Vec<(&str, &Role)> = l.literals.iter().map(|l| (l.value.as_str(), &l.role)).collect();
+        assert!(matches!(roles[..], [("row-{:02}", Role::NotFollowed(_)), ("dark", Role::Key)]), "{roles:?}");
+        assert_eq!((l.by_hand.len(), l.not_read.len(), l.calls), (0, 0, 0));
+        // Also one given through the app's own macro.
+        let (_, l) = listing(concat!(
+            "macro_rules! tr { ($key:literal) => { I18N.text(Key::named(KEYS, $key)) }; }\n",
+            "impl Form { fn label(&mut self, id: &str, title: String) {} }\nfn v(f: &mut Form) { f.label(ID, tr!(\"dark\")); }",
+        ));
+        assert_eq!(l.literals.iter().map(|l| &l.role).collect::<Vec<_>>(), [&Role::Key]);
+        // And one given to a lookup of the app's own catalog.
+        let lookup = lookups::Lookup { call: lookups::Call::Method("msg".into()), key: 0, from: None };
+        let words = Words { lookups: vec![lookup], ..Words::default() };
+        let source = "impl Form { fn label(&mut self, id: &str, title: String) {} }\nfn v(f: &mut Form) { f.label(ID, c.msg(\"dark\")); }";
+        let tree = read_files(vec![(PathBuf::from("src/lib.rs"), source.to_string())], &Names::default()).expect("it parses");
+        let l = list(&tree, &words, true);
+        assert_eq!(l.literals.iter().map(|l| &l.role).collect::<Vec<_>>(), [&Role::Key]);
+    }
+
     /// A function named as a method is no method: what it is given is text only because it passes it to `text`.
     #[test]
     fn a_label_function_of_the_app_is_followed_as_any_other() {
@@ -363,6 +487,25 @@ mod tests {
         // `row().badge("New")` isn't seen, so what the method is given isn't all known.
         let method = "impl App { fn badge(&self, s: &str) -> El { text(s) } }\nfn v(a: &App) -> El { row().child(a.badge(\"New\")) }";
         assert_eq!(through(method), (vec!["3:43 badge New".into()], 1));
+    }
+
+    /// A helper is followed through the app's own `.label(id, title)` only by the parameter that the method shows.
+    #[test]
+    fn a_helper_that_calls_an_own_method_is_followed_by_what_that_shows() {
+        let form = "impl Form { fn label(&self, id: &str, title: &str) -> El { row().key(id).child(text(title)) } }\n";
+        let title = format!("{form}fn t(s: &str) -> El {{ row().child(FORM.label(\"id\", s)) }}\nfn v() -> El {{ t(\"Save\") }}");
+        assert!(through(&title).0.contains(&"4:18 t Save".to_string()), "{:?}", through(&title));
+        let id = format!("{form}fn t(s: &str) -> El {{ row().child(FORM.label(s, TITLE)) }}\nfn v() -> El {{ t(\"save\") }}");
+        assert_eq!(through(&id).0, Vec::<String>::new());
+    }
+
+    /// What a helper is given is text, also where its element is given to a method that isn't seen to show it.
+    #[test]
+    fn a_helper_called_in_an_argument_an_own_method_does_not_show_is_followed() {
+        let text = "fn t(s: &str) -> El { text(s) }\nimpl Form { fn label(&mut self, id: &str, value: El) {} }\n";
+        let (_, l) = listing(&format!("use rune::{{El, text}};\n{text}fn v(f: &mut Form) {{ f.label(\"id\", t(\"Save\")); }}"));
+        let found: Vec<_> = l.literals.iter().map(|l| (l.value.as_str(), matches!(l.role, Role::Text { .. }))).collect();
+        assert_eq!(found, [("id", false), ("Save", true)]);
     }
 
     #[test]

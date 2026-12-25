@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use rune_a11y_lint::{Place, Tree};
 
-use crate::comments::{self, Silencer};
+use crate::comments::{self, Scope, Silencer};
 use crate::roles::Role;
 use crate::shapes::{GLUED_SENTENCE, HAND_FORMAT, HAND_PLURAL};
 use crate::strings::{Listing, Literal};
@@ -15,6 +15,8 @@ pub(crate) const UNTRANSLATED_TEXT: &str = "untranslated-text";
 pub(crate) const PLACEHOLDER_MISMATCH: &str = "placeholder-mismatch";
 pub(crate) const MISSING_KEY: &str = "missing-key";
 pub(crate) const UNUSED_KEY: &str = "unused-key";
+/// What a glob of the `--config` file that matches nothing is named, in [`crate::files`].
+pub(crate) const EXCLUDE: &str = "exclude";
 /// Every rule that `// i18n-ok(<rule>): <why>` can silence.
 pub(crate) const RULES: &[&str] = &[UNTRANSLATED_TEXT, GLUED_SENTENCE, HAND_PLURAL, HAND_FORMAT];
 /// Every rule it can't.
@@ -77,23 +79,37 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
         let comments = silencers.get(file).filter(|found| !found.is_empty());
         let pardon = comments.zip(tree.files.get(file)).and_then(|(found, source)| {
             let lines = silenced.entry((file, f.rule)).or_insert_with(|| pardons(&source.text, found, f.rule));
-            let at = (*lines.get(f.line.checked_sub(1)?)?)?;
-            Some((at, found.get(at)?.reason))
+            let at_site = lines.get(f.line.checked_sub(1)?).copied().flatten();
+            // The nearest first: one for the file only where none is at the site.
+            let at = at_site.or_else(|| found.iter().position(|s| s.rule == f.rule && matches!(s.scope, Scope::File { .. })))?;
+            Some((at, found.get(at)?))
         });
-        if let Some((at, reason)) = pardon {
+        if let Some((at, silencer)) = pardon {
             used.insert((file, at));
-            if reason {
+            if silencer.reason {
                 checked.silenced += 1;
                 continue;
             }
-            f.message = format!("`i18n-ok({0})` needs a reason: `// i18n-ok({0}): why`", f.rule);
+            // One for the file says so itself, once.
+            if silencer.scope == Scope::Site {
+                f.message = format!("`i18n-ok({0})` needs a reason: `// i18n-ok({0}): why`", f.rule);
+            }
         }
         checked.findings.push(f);
     }
     for (file, found) in silencers.iter().enumerate() {
-        for (_, s) in found.iter().enumerate().filter(|(at, _)| !used.contains(&(file, *at))) {
-            let message = if RULES.contains(&s.rule.as_str()) {
-                format!("`i18n-ok({})` silences nothing here: remove it", s.rule)
+        for (at, s) in found.iter().enumerate() {
+            let message = if used.contains(&(file, at)) {
+                match s.scope {
+                    Scope::File { mark } if !s.reason => format!("`{mark}({0})` needs a reason: `{mark}({0}): why`", s.rule),
+                    _ => continue,
+                }
+            } else if RULES.contains(&s.rule.as_str()) {
+                match s.scope {
+                    Scope::Site => format!("`i18n-ok({})` silences nothing here: remove it", s.rule),
+                    Scope::File { mark } => format!("`{mark}({})` silences nothing in this file: remove it", s.rule),
+                    Scope::Late => format!("`i18n-ok-file({})` holds only before the file's first item: move it there", s.rule),
+                }
             } else if CATALOG_RULES.contains(&s.rule.as_str()) {
                 format!("no comment silences `{}`: its findings are in a catalog", s.rule)
             } else {
@@ -138,7 +154,7 @@ fn pardons(text: &str, found: &[Silencer], rule: &str) -> Vec<Option<usize>> {
     for (i, line) in text.lines().enumerate() {
         let mut here = above;
         while let Some((at, s)) = silencers.next_if(|(_, s)| s.line <= i + 1) {
-            if s.rule == rule {
+            if s.rule == rule && s.scope == Scope::Site {
                 here = Some(at);
             }
         }
@@ -304,6 +320,40 @@ mod tests {
             ["3:18 untranslated-text: `i18n-ok(untranslated-text)` needs a reason: `// i18n-ok(untranslated-text): why`"]
         );
         assert_eq!(findings(&view("row().child(text(\"mek\")) // i18n-ok(untranslated-text):  ")).len(), 1);
+    }
+
+    #[test]
+    fn a_reason_for_the_file_silences_each_site() {
+        let body = view("row().child(text(\"One\")).child(text(\"Two\"))\n.label(s.names.join(\", \"))");
+        for mark in ["//! i18n-ok(untranslated-text): a gallery\n", "// i18n-ok-file(untranslated-text): a gallery\n"] {
+            let (_, c) = checked(&format!("{mark}{body}"));
+            assert_eq!((c.silenced, c.findings.iter().map(|f| f.rule).collect::<Vec<_>>()), (2, vec![HAND_FORMAT]), "{mark}");
+        }
+        // The nearest counts: one at the site without a reason leaves its finding.
+        let near = body.replace("\n.label", " // i18n-ok(untranslated-text)\n.label");
+        let (_, c) = checked(&format!("//! i18n-ok(untranslated-text): a gallery\n{near}"));
+        assert_eq!((c.silenced, c.findings.len()), (0, 4), "{:?}", c.findings);
+    }
+
+    #[test]
+    fn a_silencer_for_the_file_that_is_wrong_is_a_finding() {
+        let one = view("text(\"One\")");
+        let written = "untranslated-text: \"One\" given to text() is written in the code, not taken from a catalog";
+        assert_eq!(
+            findings(&format!("//! i18n-ok(untranslated-text)\n{one}")),
+            [
+                "1:1 i18n-ok: `//! i18n-ok(untranslated-text)` needs a reason: `//! i18n-ok(untranslated-text): why`".to_string(),
+                format!("4:6 {written}"),
+            ]
+        );
+        assert_eq!(
+            findings(&format!("// i18n-ok-file(hand-plural): none\n{one}\n// i18n-ok-file(untranslated-text): late")),
+            [
+                "1:1 i18n-ok: `// i18n-ok-file(hand-plural)` silences nothing in this file: remove it".to_string(),
+                format!("4:6 {written}"),
+                "6:1 i18n-ok: `i18n-ok-file(untranslated-text)` holds only before the file's first item: move it there".to_string(),
+            ]
+        );
     }
 
     #[test]

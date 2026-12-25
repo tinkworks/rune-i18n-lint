@@ -11,7 +11,8 @@ rune-i18n-lint app              # check every .rs file under app/
 rune-i18n-lint app --strings    # list the string literals given to text builders under app/
 rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
 rune-i18n-lint app --base main  # only what the change since main adds
-rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog
+rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog, files to leave out
+rune-i18n-lint app --baseline i18n-baseline.json  # accept the old findings that file counts, fail when a file has more
 ```
 
 A finding is one line: `src/ui.rs:14:16: untranslated-text: "Save" given to .label() is written in the code, not taken
@@ -43,6 +44,8 @@ What `untranslated-text` passes over, each counted in the summary:
 - a literal given to code it doesn't follow: a function or method in the argument (`text(tidy("Save"))`,
   `names.get("save")`), a macro other than `format!`, `format_args!`, `concat!` and one that names a message
   (`tr!("save")`), a closure. `--not-read` lists each with what it was given to;
+- a literal given to a method of the app that only shares its name with Rune's, `form.label("dark-mode", DARK_MODE)`, for a
+  parameter that isn't seen to reach a text builder (see below). `--not-read` lists it too;
 - code only compiled for tests.
 
 A macro of the app is known by its name. Its argument is a key only when that is sure: every rule that may take that many
@@ -71,13 +74,19 @@ names and shapes, not types:
   `{}` isn't found: whether it is given a number can't be seen. For
   the same reason `{:.8}` on a string, which cuts it short, is found: silence it.
 
-None of them follows a variable or a helper: `let s = if n == 1 { "" } else { "s" };` before the builder isn't found, and
-neither is `t(format!("{:.2}", x))` when `t` is a function of the app that passes it to `text`.
+None of them follows a variable: `let s = if n == 1 { "" } else { "s" };` before the builder isn't found. What a helper is
+given is looked at too: `t(format!("{:.2}", x))`, when `t` is a function of the app that passes it to `text`, is found, but
+with `--base` only when the change touches the helper's file.
 
 A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the finding's line or in the comment lines right
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
 rule that exists, is a finding of its own, named `i18n-ok`. A comment silences only the rule it
 names: a line with findings of two rules needs two comments, one above the other.
+
+One comment can hold for a whole file: `//! i18n-ok(<rule>): <why>` in the file's own doc comment, or
+`// i18n-ok-file(<rule>): <why>` before its first item (a `use` is one). It silences each finding of that rule in the file, and
+each counts as silenced. A comment at the site goes before it. Without a reason all the findings stay, and the comment is a
+finding of its own; so is one that silences nothing, and an `i18n-ok-file` after the first item.
 
 The last three rules read the `rune-i18n` catalogs under the root: each directory with a `locales.json`, in the layers and
 languages that lists, the first of which is the source. So name the directory that holds both the catalog and all the code
@@ -107,6 +116,7 @@ What happens to a literal:
 | in `format!` or another macro whose arguments are expressions | listed, with the macro's name; the argument counts as not read in part |
 | in a constant or a variable: `text(SAVE)` | not listed; the argument counts as not read (tinkworks/rune-a11y-lint#18) |
 | given to a helper that passes it to `text`: `t("Save")` | listed, as given to `t`; see below |
+| given to the app's own `.label(id, title)` | listed; text only for a parameter that reaches a text builder there, see below |
 | in a macro whose arguments aren't expressions | not read; stderr names the macro |
 | in code only compiled for tests (`#[cfg(test)]`) | not listed; counted |
 
@@ -120,10 +130,18 @@ fn t(s: impl Into<String>) -> El { let s = s.into(); text(s).font(body()) }
 What a call gives that parameter is then read as a text builder's argument is, and the call counts as one of a text
 builder. A parameter isn't followed when the helper changes it (`text(s.trim())`, `mut s`, `&mut String`), gives its name to
 something else, or is itself passed by name (`.map(t)`). `text(s)` in the helper counts as not read unless every call of
-the helper under the root is known and one is outside tests. A call may be out of sight when the helper's name is also
+the helper under the root is known and one is outside tests; one in a file that `exclude` names isn't looked for. A call may be out of sight when the helper's name is also
 called where the call can't be resolved (from `main.rs` to a helper in `lib.rs`, or through a `pub use`), is imported
 with `as`, or stands alone in a file that imports it, or everything (`*`), by a path that doesn't begin with `crate`,
 `self` or `super`. With `--base` it always counts as not read, unless the helper is a closure.
+
+A method is known by its name, whatever it is called on: `Button::new("id").label("Save")` is text. But Rune's `.label()`,
+`.help()` and `.description()` take one argument and its `.placeholder()` two. A call with more, when the app has a method of
+that name with as many parameters outside its tests, is read as one to that method. What it is given is then text only for a
+parameter that the method passes to a text builder, as it is or in another type (`text(title.into())`); not when it
+changes it first, keeps it in a field, uses it in a closure that has a name (`let line = |k| text(title)`), or passes it to a
+helper or to another such method. Of several such methods, one that does is enough. A name that only `--config` gives has no
+known number of arguments, so this isn't done for it.
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and
@@ -148,13 +166,42 @@ A change that touches no `.rs` file and no catalog under the root adds nothing: 
 `.rs` file is exit code 2.
 
 What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
-change doesn't touch, is taken for Rune's. And a helper in such a file isn't known, so `t("Save")` in a changed view is a
-finding only without `--base`. Files that git ignores are never part of a change.
+change doesn't touch, is taken for Rune's, and so is a method `.label(id, title)` of the app's own in such a file. A comment
+that silences the finding on such an id silences nothing in a run over the whole app, which reports the comment: an app that
+runs both can't satisfy both with one. And a helper in such a file isn't known, so `t("Save")` in a changed view is a finding
+only without `--base`. Files that git ignores are never part of a change.
 
 On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
 right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
 the median of 21 runs of a release build on a 4-vCPU Intel Xeon at 2.10 GHz (Linux VM), 2026-12-25, of
 `rune-i18n-lint app --base HEAD^` with that commit checked out.
+
+### An app with old findings: `--baseline FILE`
+
+```json
+{
+  "src/footer.rs": 1,
+  "src/toolbar.rs": 2
+}
+```
+
+An app that adopts the rule late stores how many `untranslated-text` findings each file has, a number that may only go
+down. `--write-baseline FILE` writes it: each file's path under the root, which must be a directory, sorted, without the
+files that have none. It accepts whatever it finds, so read its diff.
+
+With `--baseline FILE`, a file with more findings than its entry fails, and a file without an entry has 0. All its
+`untranslated-text` findings are listed, because a count can't tell which one is new, and stderr says
+`src/footer.rs: 2 over the baseline of 1`. So text that moves within its file passes, and text that moves to another file
+fails there. A file with fewer passes, and stderr says `src/toolbar.rs: 1 under the baseline of 2: lower it`;
+`--strict-baseline` fails then too, so that each entry is always the count of now. The summary counts the findings within
+the baseline apart from the new ones.
+
+A baseline accepts only `untranslated-text`: a finding of any other rule fails as without it. A baseline that isn't there,
+or isn't such a file, is exit code 2.
+
+`baseline = "i18n-baseline.json"` in the `--config` file is the same as the flag, with the path from that file's directory;
+the flag goes before it. `--base` reports what a change adds, whatever the baseline: it takes no `--baseline`, and doesn't
+read the config file's.
 
 ### Other names: `--config FILE`
 
@@ -193,11 +240,26 @@ counted. An argument of a text builder that is such a call with its key in sight
 A method is known by its name alone, whatever it is called on. The three rules on catalogs read only `rune-i18n`'s, so they say
 nothing about these keys.
 
+Files that never ship, such as a component gallery or an example, are left out in the same file:
+
+```toml
+exclude = ["src/gallery/**", "examples/**"]
+```
+
+A glob is a whole path from the root, with `/`: `*` is any part of a name, `?` is one character, and `**` alone between two
+`/` is any number of directories. The `.rs` files they match aren't read, so one that doesn't parse is no error and a key
+that only they name is an `unused-key`; nor is a catalog whose `locales.json` they match. The summary counts them:
+`2 files excluded`. A glob that matches no file is a finding named `exclude`, at its line in the config file, so that a
+renamed directory isn't checked again without a word. A glob of another form is exit code 2, and so is a root with every
+`.rs` file excluded. A root that is one file is read whatever `exclude` says. With `--base`, the files are left out before and
+after the change, so text that leaves one is new; whether each glob matches a file isn't checked, because that needs all
+the files.
+
 ### What it doesn't see
 
 These it doesn't see, and doesn't count:
 
-- files it doesn't read: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
+- files it doesn't read, beside those that `exclude` names: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
   behind a link to a directory, or named by `include!`;
 - text given to another builder of Rune's that `--config` doesn't name (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
   of another crate (`Cell::text("OK")`);
@@ -244,9 +306,9 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read) |
-| 1 | At least one finding |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file that is wrong, a `--base` that git can't compare with, or a list that couldn't be written |
+| 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read, `--baseline`: no file over its entry and nothing from another rule, `--write-baseline`: it was written) |
+| 1 | At least one finding that no baseline accepts, or with `--strict-baseline` a file under its entry |
+| 2 | No answer: no root given, no `.rs` file or every one excluded, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file or a baseline that is wrong, a `--base` that git can't compare with, or a list or a baseline that couldn't be written |
 
 ## License
 

@@ -41,12 +41,17 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
 - `src/change.rs`: `--base REV`: the files a change touches, now and before, from `git`, and which findings are new. It
   knows no rule, so that rune-a11y-lint can take it.
-- `src/config.rs`: the names of the text builders: Rune's, or the `--config` file's. It also reads that file's `lookups`.
+- `src/config.rs`: the names of the text builders: Rune's, or the `--config` file's. It also reads that file's `lookups`,
+  `baseline` and `exclude`.
+- `src/files.rs`: the files under the root, and the `exclude` globs that leave some out. A glob that matches none is a finding.
+- `src/baseline.rs`: `--baseline FILE`: how many `untranslated-text` findings each file may have, and which files differ.
 - `src/lookups.rs`: the lookups of an app's own catalog (`c.text(k::SAVE)`), and which arguments are nothing but these.
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never
   here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
 - `src/helpers.rs`: the app's own functions that pass a parameter to a text builder, so that what a call gives them is text.
+- `src/methods.rs`: the app's own methods named as one of Rune's that take more arguments, and which of their parameters reach
+  a text builder.
 - `src/roles.rs`: what each literal in an argument is (the text, a key, given to other code), from the argument parsed
   again with `syn`. A key is the name given to `rune-i18n`'s `Key::named` or `PluralKey::named`, or to a lookup the
   `--config` file names, never guessed from its look.
@@ -54,7 +59,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   their tokens.
 - `src/shapes.rs`: what is done by hand in an argument (`glued-sentence`, `hand-plural`, `hand-format`), from the argument
   parsed with `syn`. `rune-i18n`'s methods are known by name and number of arguments.
-- `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, found by `src/comments.rs`.
+- `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, for a site or a whole file, found by `src/comments.rs`.
 - `src/catalogs.rs`: finds and reads the `rune-i18n` catalogs under the root as Rune's `codegen` does, and the rules on them:
   `placeholder-mismatch`, `missing-key`, `unused-key`. `src/json.rs`: JSON with the line and column of each key.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`. A rule has a fixture that fails (`<rule>_fails`, with `_` for
