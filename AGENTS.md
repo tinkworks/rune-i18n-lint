@@ -41,7 +41,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
 - `src/change.rs`: `--base REV`: the files a change touches, now and before, from `git`, and which findings are new. It
   knows no rule, so that rune-a11y-lint can take it.
-- `src/config.rs`: the names of the text builders: Rune's, or the `--config` file's. It also reads that file's `lookups`.
+- `src/config.rs`: the names of the text builders: Rune's, or the `--config` file's. It also reads that file's `lookups`
+  and `baseline`.
+- `src/baseline.rs`: `--baseline FILE`: how many `untranslated-text` findings each file may have, and which files differ.
 - `src/lookups.rs`: the lookups of an app's own catalog (`c.text(k::SAVE)`), and which arguments are nothing but these.
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never

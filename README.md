@@ -12,6 +12,7 @@ rune-i18n-lint app --strings    # list the string literals given to text builder
 rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
 rune-i18n-lint app --base main  # only what the change since main adds
 rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog
+rune-i18n-lint app --baseline i18n-baseline.json  # accept the old findings that file counts, fail when a file has more
 ```
 
 A finding is one line: `src/ui.rs:14:16: untranslated-text: "Save" given to .label() is written in the code, not taken
@@ -140,6 +141,33 @@ right after a checkout, when git reads each `.rs` and `.json` file again; a chan
 the median of 21 runs of a release build on a 4-vCPU Intel Xeon at 2.10 GHz (Linux VM), 2026-12-25, of
 `rune-i18n-lint app --base HEAD^` with that commit checked out.
 
+### An app with old findings: `--baseline FILE`
+
+```json
+{
+  "src/footer.rs": 1,
+  "src/toolbar.rs": 2
+}
+```
+
+An app that adopts the rule late stores how many `untranslated-text` findings each file has, a number that may only go
+down. `--write-baseline FILE` writes it: each file's path under the root, which must be a directory, sorted, without the
+files that have none. It accepts whatever it finds, so read its diff.
+
+With `--baseline FILE`, a file with more findings than its entry fails, and a file without an entry has 0. All its
+`untranslated-text` findings are listed, because a count can't tell which one is new, and stderr says
+`src/footer.rs: 2 over the baseline of 1`. So text that moves within its file passes, and text that moves to another file
+fails there. A file with fewer passes, and stderr says `src/toolbar.rs: 1 under the baseline of 2: lower it`;
+`--strict-baseline` fails then too, so that each entry is always the count of now. The summary counts the findings within
+the baseline apart from the new ones.
+
+A baseline accepts only `untranslated-text`: a finding of any other rule fails as without it. A baseline that isn't there,
+or isn't such a file, is exit code 2.
+
+`baseline = "i18n-baseline.json"` in the `--config` file is the same as the flag, with the path from that file's directory;
+the flag goes before it. `--base` reports what a change adds, whatever the baseline: it takes no `--baseline`, and doesn't
+read the config file's.
+
 ### Other names: `--config FILE`
 
 ```toml
@@ -227,9 +255,9 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read) |
-| 1 | At least one finding |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file that is wrong, a `--base` that git can't compare with, or a list that couldn't be written |
+| 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read, `--baseline`: no file over its entry and nothing from another rule, `--write-baseline`: it was written) |
+| 1 | At least one finding that no baseline accepts, or with `--strict-baseline` a file under its entry |
+| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file or a baseline that is wrong, a `--base` that git can't compare with, or a list or a baseline that couldn't be written |
 
 ## License
 

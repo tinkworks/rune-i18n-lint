@@ -13,7 +13,9 @@ pub(crate) enum Json {
     Array(Vec<Json>),
     /// In the order written; a name may stand in it twice.
     Object(Vec<(Name, Json)>),
-    /// A number, `true`, `false` or `null`.
+    /// As written.
+    Number(String),
+    /// `true`, `false` or `null`.
     Other,
 }
 
@@ -49,6 +51,20 @@ pub(crate) fn parse(text: &str) -> Result<Json, String> {
         if p.chars.peek().is_none() { Ok(v) } else { Err("something follows the value".to_string()) }
     });
     value.map_err(|why| format!("{}:{}: {why}", p.line, p.column))
+}
+
+/// `text` as a JSON string, with its quotes.
+pub(crate) fn quoted(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 struct Parser<'t> {
@@ -139,7 +155,11 @@ impl Parser<'_> {
             self.next();
         }
         let number = word.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && word.parse::<f64>().is_ok_and(f64::is_finite);
-        if number || matches!(word.as_str(), "true" | "false" | "null") { Ok(Json::Other) } else { Err("expected a value".into()) }
+        match word.as_str() {
+            "true" | "false" | "null" => Ok(Json::Other),
+            _ if number => Ok(Json::Number(word)),
+            _ => Err("expected a value".into()),
+        }
     }
 
     fn string(&mut self) -> Result<String, String> {
