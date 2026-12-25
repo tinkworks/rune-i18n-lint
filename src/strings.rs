@@ -417,6 +417,11 @@ mod tests {
             ("src/main.rs", "use myapp::t as tr;\nfn w() -> El { tr(\"Save\") }"),
             ("src/main.rs", "macro_rules! save { () => { t(\"Save\") } }"),
             ("src/lib.rs", "mod ui;\nfn w() -> El { row().child(ui::t(\"Save\")) }"),
+            // The method is found, and what it is called on isn't.
+            (
+                "src/lib.rs",
+                "mod ui;\nfn w() -> El { row().child(ui::t(\"Save\").card()) }\nimpl Card for El { fn card(self) -> El { row().child(self) } }",
+            ),
         ] {
             assert_eq!(not_read_with(&[("src/ui/mod.rs", "mod text;\npub use text::t;"), (path, text)], true), 1, "{text}");
         }
@@ -434,6 +439,30 @@ mod tests {
         };
         assert_eq!(not_read(&[("src/lib.rs", lib)]), Vec::<String>::new());
         assert_eq!(not_read(&[("src/lib.rs", lib), ("src/main.rs", main)]), ["src/lib.rs:2:32"]);
+    }
+
+    #[test]
+    fn a_helper_of_the_library_called_from_main_under_a_method_is_not_read() {
+        let lib = concat!(
+            "use rune::{El, text};\npub fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(\"Here\") }\n",
+            "pub trait Card: Into<El> { fn card(self) -> El { rune::row().child(self.into()) } }\nimpl Card for El {}",
+        );
+        let main = "use myapp::{Card, t};\nfn w() -> El { rune::row().child(t(\"Save\").card()) }";
+        let files = [("src/lib.rs", lib), ("src/main.rs", main)].map(|(p, t)| (PathBuf::from(p), t.to_string())).to_vec();
+        let tree = read_files(files, &Names::default()).expect("it parses");
+        assert_eq!(list(&tree, &Words::default(), true).not_read.len(), 1);
+    }
+
+    #[test]
+    fn a_helper_with_a_raw_name_is_found_out_of_sight() {
+        let lib = "use rune::{El, text};\npub fn r#match(s: &str) -> El { text(s) }\nfn v() -> El { r#match(\"Here\") }";
+        let not_read = |main: &[(&str, &str)]| {
+            let files = main.iter().chain(&[("src/lib.rs", lib)]).map(|(p, t)| (PathBuf::from(p), (*t).to_string())).collect();
+            let tree = read_files(files, &Names::default()).expect("it parses");
+            list(&tree, &Words::default(), true).not_read.len()
+        };
+        assert_eq!(not_read(&[]), 0);
+        assert_eq!(not_read(&[("src/main.rs", "fn w() -> El { rune::row().child(myapp::r#match(\"Save\")) }")]), 1);
     }
 
     #[test]

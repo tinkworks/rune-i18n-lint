@@ -47,20 +47,20 @@ impl Helpers {
         }
         let mut count: HashMap<&str, usize> = HashMap::new();
         for f in tree.functions.iter().filter(|f| f.kind == Kind::Function) {
-            *count.entry(&f.name).or_default() += 1;
+            *count.entry(plain(&f.name)).or_default() += 1;
         }
         let called = |f: &usize| calls.get(f).is_some_and(|calls| calls.iter().any(|(chain, _)| !chain.test));
         // The reader gives a call of a method on an element (`row().badge("New")`) without the function, and leaves
         // open which of several with one name is called.
-        let alone = |f: &&Function| whole && f.kind == Kind::Function && count.get(f.name.as_str()) == Some(&1);
+        let alone = |f: &&Function| whole && f.kind == Kind::Function && count.get(plain(&f.name)) == Some(&1);
         let candidates = helpers.text.iter().map(|(f, _)| *f).filter(called);
-        let single: HashSet<&str> = candidates.filter_map(|f| tree.functions.get(f)).filter(alone).map(|f| f.name.as_str()).collect();
+        let single: HashSet<&str> = candidates.filter_map(|f| tree.functions.get(f)).filter(alone).map(|f| plain(&f.name)).collect();
         let hidden = out_of_sight(tree, &single);
         let known = |f: &usize| {
             let function = tree.functions.get(*f);
             called(f)
                 && function
-                    .is_some_and(|f| f.kind == Kind::Closure || (single.contains(f.name.as_str()) && !hidden.contains(f.name.as_str())))
+                    .is_some_and(|f| f.kind == Kind::Closure || (single.contains(plain(&f.name)) && !hidden.contains(plain(&f.name))))
         };
         helpers.all_calls_known = helpers.text.iter().map(|(f, _)| *f).filter(known).collect();
         helpers
@@ -77,6 +77,11 @@ impl Helpers {
     }
 }
 
+/// `name` as it is without the `r#` of a raw identifier: `r#t` and `t` are one name.
+fn plain(name: &str) -> &str {
+    name.trim_start_matches("r#")
+}
+
 /// Those of `names`, each of one function, that the tree's files also have where the reader didn't find a call of that
 /// function. It leaves out a call that it can't resolve, such as one through a re-export or from another crate of the
 /// package, so only the names in the source tell. A variable counts too in a file that may import the function.
@@ -85,10 +90,13 @@ fn out_of_sight<'n>(tree: &Tree, names: &HashSet<&'n str>) -> HashSet<&'n str> {
     if names.is_empty() {
         return hidden;
     }
-    let mut calls: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut calls: HashMap<usize, HashSet<(usize, &str)>> = HashMap::new();
     for chain in &tree.chains {
-        if let Start::Function { function: Some(_), .. } = chain.start {
-            calls.entry(chain.place.file).or_default().insert(chain.place.bytes.start);
+        // The chain of a method begins where what it is called on does: in `t("Save").card()`, at `t`.
+        if let Start::Function { function: Some(f), .. } = chain.start
+            && let Some(f) = tree.functions.get(f).filter(|f| f.kind != Kind::Method)
+        {
+            calls.entry(chain.place.file).or_default().insert((chain.place.bytes.start, plain(&f.name)));
         }
     }
     for (i, file) in tree.files.iter().enumerate() {
@@ -104,8 +112,8 @@ fn out_of_sight<'n>(tree: &Tree, names: &HashSet<&'n str>) -> HashSet<&'n str> {
 
 struct Mentions<'a, 'n> {
     names: &'a HashSet<&'n str>,
-    /// Where the calls that the reader resolved begin in the file.
-    calls: &'a HashSet<usize>,
+    /// Where the calls that the reader resolved begin in the file, each with the name of its function.
+    calls: &'a HashSet<(usize, &'a str)>,
     hidden: &'a mut HashSet<&'n str>,
     /// Those that stand alone and aren't called: `.map(t)`, or a variable. It is the function only where the file imports
     /// it: in the function's own module the reader finds it, and then the function is [`Function::passed`].
@@ -135,7 +143,7 @@ impl Mentions<'_, '_> {
                     import = (!punct(after(1), '<')).then_some(own);
                 }
                 TokenTree::Ident(n) => {
-                    let Some(name) = self.names.get(n.to_string().trim_start_matches("r#")).copied() else { continue };
+                    let Some(name) = self.names.get(plain(&n.to_string())).copied() else { continue };
                     let path = punct(after(1), ':') && punct(after(2), ':');
                     let called = matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
                         || (path && punct(after(3), '<'));
@@ -162,7 +170,7 @@ impl Mentions<'_, '_> {
                     {
                         first = at;
                     }
-                    let resolved = || tokens.get(first).is_some_and(|t| self.calls.contains(&t.span().byte_range().start));
+                    let resolved = || tokens.get(first).is_some_and(|t| self.calls.contains(&(t.span().byte_range().start, name)));
                     if !(other || called && resolved()) {
                         if import.is_some() || called || first < i {
                             self.hidden.insert(name);
