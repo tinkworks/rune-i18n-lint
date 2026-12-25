@@ -96,7 +96,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
     let macros = Macros::of(tree);
-    let own = OwnMethods::of(tree, words, |chain| text_calls(tree, words, chain).flat_map(|(name, _, args)| text_args(name, args)));
+    let own = OwnMethods::of(tree, words);
     for chain in &tree.chains {
         for (builder, method, all) in text_calls(tree, words, chain) {
             let own = if method { own.text(builder, all.len()) } else { None };
@@ -200,7 +200,7 @@ fn position(place: &Place, source: &str, at: usize) -> (usize, usize) {
 }
 
 /// The calls of `chain` named as text builders, each with whether it is a method and all its arguments.
-fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator<Item = (&'t str, bool, &'t [Arg])> {
+pub(crate) fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator<Item = (&'t str, bool, &'t [Arg])> {
     let start = match &chain.start {
         Start::Builder { name, args } if words.is_builder(name) => Some((name.as_str(), false, args.as_slice())),
         // The reader knows a method by its name alone. When the app has a method `label` that returns an element, a chain
@@ -216,7 +216,7 @@ fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator
 }
 
 /// Those of `args`, given to Rune's text builder `name`, that may be text.
-fn text_args<'t>(name: &str, args: &'t [Arg]) -> &'t [Arg] {
+pub(crate) fn text_args<'t>(name: &str, args: &'t [Arg]) -> &'t [Arg] {
     if ONLY_TEXT.contains(&name) { args } else { args.get(..1).unwrap_or(args) }
 }
 
@@ -356,6 +356,19 @@ mod tests {
         // The method may return an element, and then a chain begins with it.
         let element = "fn label(&self, id: &str, title: &str) -> El { row().key(id).child(text(title)) }";
         assert_eq!(given_to_own(element, call), is(false, true));
+    }
+
+    /// A call inside a method is read as any other: `.label(id, title)` there is to the app's method, not to Rune's.
+    #[test]
+    fn a_method_that_forwards_to_one_of_the_app_shows_nothing_by_it() {
+        let label = "fn label(&mut self, id: &str, title: Key) { self.form.label(id, title); }";
+        assert_eq!(given_to_own(label, "f.label(\"dark\", DARK);"), [("dark".into(), false)]);
+        let both =
+            "fn label(&mut self, id: &str, title: Key) {}\nfn description(&mut self, id: &str, title: Key) { self.label(id, title); }";
+        assert_eq!(given_to_own(both, "f.description(\"dark\", DARK);"), [("dark".into(), false)]);
+        // What it also gives to a text builder is text, and so is what it gives to Rune's own `.label()`.
+        let shows = "fn label(&mut self, id: &str, title: &str) { self.form.label(id, title); self.add(row().label(title)); }";
+        assert_eq!(given_to_own(shows, "f.label(\"dark\", \"Dark\");"), [("dark".into(), false), ("Dark".into(), true)]);
     }
 
     /// Rune's own `.label()` takes one argument and `.placeholder()` two, and a method with another number isn't the one called.

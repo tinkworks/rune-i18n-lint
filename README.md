@@ -115,8 +115,9 @@ A method is known by its name, whatever it is called on: `Button::new("id").labe
 `.help()` and `.description()` take one argument and its `.placeholder()` two. A call with more, when the app has a method of
 that name with as many parameters outside its tests, is read as one to that method. What it is given is then text only for a
 parameter that the method passes to a text builder, as it is or in another type (`text(title.into())`); not when it
-changes it first, keeps it in a field, or passes it to a helper. Of several such methods, one that does is enough. A name that only
-`--config` gives has no known number of arguments, so this isn't done for it.
+changes it first, keeps it in a field, uses it in a closure that has a name (`let line = |k| text(title)`), or passes it to a
+helper or to another such method. Of several such methods, one that does is enough. A name that only `--config` gives has no
+known number of arguments, so this isn't done for it.
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and

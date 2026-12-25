@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use rune_a11y_lint::{Arg, ArgKind, Chain, Function, Kind, Tree};
+use rune_a11y_lint::{Arg, ArgKind, Function, Kind, Tree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, ItemFn, Pat, Token};
 
 use crate::config::Words;
 use crate::roles;
+use crate::strings::{text_args, text_calls};
 
 /// How many arguments Rune's method `name` takes. `None` for a name that isn't Rune's: a `--config` file doesn't say.
 fn takes(name: &str) -> Option<usize> {
@@ -26,13 +27,9 @@ fn takes(name: &str) -> Option<usize> {
 pub(crate) struct OwnMethods<'t>(HashMap<&'t str, HashMap<usize, BTreeSet<usize>>>);
 
 impl<'t> OwnMethods<'t> {
-    /// Those in `tree`. `given` has the arguments of calls of Rune's text builders that are text, for a chain. Methods with one
-    /// name and as many parameters are told apart by nothing at a call: a parameter is text when it is in any of them.
-    pub(crate) fn of<'a, I>(tree: &'t Tree, words: &Words, given: impl Fn(&'t Chain) -> I) -> OwnMethods<'t>
-    where
-        't: 'a,
-        I: Iterator<Item = &'a Arg>,
-    {
+    /// Those in `tree`. Methods with one name and as many parameters are told apart by nothing at a call: a parameter is text
+    /// when it is in any of them. One given to another of these methods isn't followed there.
+    pub(crate) fn of(tree: &'t Tree, words: &Words) -> OwnMethods<'t> {
         let own = |f: &Function| {
             let more = takes(&f.name).is_some_and(|n| f.params.len() > n);
             more && f.kind == Kind::Method && !f.test && words.is_method(&f.name)
@@ -46,7 +43,10 @@ impl<'t> OwnMethods<'t> {
         }
         for chain in &tree.chains {
             let Some(f) = chain.function.and_then(|f| tree.functions.get(f)).filter(|f| own(f)) else { continue };
-            for param in given(chain).filter_map(|arg| parameter(tree, f, arg)) {
+            let runes = text_calls(tree, words, chain).filter(|(name, method, args)| !method || methods.text(name, args.len()).is_none());
+            let params: Vec<usize> =
+                runes.flat_map(|(name, _, args)| text_args(name, args)).filter_map(|arg| parameter(tree, f, arg)).collect();
+            for param in params {
                 methods.0.entry(&f.name).or_default().entry(f.params.len()).or_default().insert(param);
             }
         }
