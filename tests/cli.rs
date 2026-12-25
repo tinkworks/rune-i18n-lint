@@ -154,9 +154,10 @@ fn text_written_in_the_code_is_a_finding_with_its_rule_and_place() {
         format!("{at}:17:9: i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it"),
         format!("{at}:19:21: untranslated-text: \"Saved\" given to text() {written}"),
         format!("{at}:19:31: i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text"),
+        format!("{at}:21:21: untranslated-text: \"Try another word\" given to hint() {written}"),
     ];
     assert_eq!(stdout(&out), expected.map(|l| l + "\n").concat());
-    assert!(stderr(&out).contains("14 findings, 0 silenced, among 13 string literals"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("15 findings, 0 silenced, among 14 string literals"), "{}", stderr(&out));
 }
 
 /// Keys, identifiers, text without a letter, a silenced site and test code pass; what isn't followed is counted.
@@ -168,9 +169,9 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
     assert_eq!(
         stderr(&out),
         concat!(
-            "0 findings, 1 silenced, among 10 string literals from 9 text builder calls in 1 files\n",
-            "not checked: 2 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
-            "not read: 1 literals given to code that isn't followed, 5 arguments (5 of them in part), 0 macros\n",
+            "0 findings, 1 silenced, among 11 string literals from 12 text builder calls in 1 files\n",
+            "not checked: 3 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
+            "not read: 1 literals given to code that isn't followed, 7 arguments (6 of them in part), 0 macros\n",
             "no catalog (`locales.json`) there: no key and no translation was checked\n",
         )
     );

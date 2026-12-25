@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 
 use crate::config::Words;
+use crate::helpers::Helpers;
 use crate::roles::{self, Role};
 
 /// Rune's text builders that take nothing but text. Of any other, only the first argument is: `.placeholder("Find", color)`.
@@ -14,7 +15,7 @@ const ONLY_TEXT: &[&str] = &["text", "label", "help", "description"];
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Literal {
     pub(crate) place: Place,
-    /// `text`, or the method: `label`.
+    /// `text`, the method (`label`), or the app's function that passes it to one (`t`).
     pub(crate) builder: String,
     /// Whether the builder is a method.
     pub(crate) method: bool,
@@ -59,7 +60,7 @@ pub(crate) struct Listing {
     pub(crate) literals: Vec<Literal>,
     /// By file and then as they are written.
     pub(crate) not_read: Vec<NotRead>,
-    /// Calls of a text builder outside test code.
+    /// Calls of a text builder outside test code, and of a function of the app that passes a parameter to one.
     pub(crate) calls: usize,
     /// String literals given to a text builder in code only compiled for tests, which aren't listed.
     pub(crate) in_tests: usize,
@@ -67,14 +68,18 @@ pub(crate) struct Listing {
     pub(crate) deciding: usize,
 }
 
-/// Every string literal given to one of the text builders `words` in `tree`, and every argument of one that isn't a literal.
+/// Every string literal given to one of the text builders `words` in `tree`, there or through a function's parameter, and
+/// every argument of one that isn't a literal.
 pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut literals = BTreeMap::new();
     let mut not_read = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
+    let given = tree.chains.iter().flat_map(|c| text_calls(tree, words, c).flat_map(move |(_, _, args)| args.iter().map(move |a| (c, a))));
+    let helpers = Helpers::of(tree, given);
     for chain in &tree.chains {
-        for (builder, method, args) in text_calls(tree, words, chain) {
+        let direct = text_calls(tree, words, chain).map(|(builder, method, args)| (builder, method, args.iter().collect()));
+        for (builder, method, args) in helper_call(tree, words, &helpers, chain).into_iter().chain(direct) {
             if chain.test {
                 listing.in_tests += args.iter().map(|a| a.strings.len()).sum::<usize>();
                 continue;
@@ -107,6 +112,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
                 }
                 let why = match (&arg.kind, arg.strings.is_empty()) {
                     (ArgKind::Text(_), _) => continue,
+                    (_, true) if helpers.read_at_calls(tree, chain, arg) => continue,
                     (ArgKind::Name(_), true) => Why::Name,
                     (_, true) => Why::NoLiteral,
                     (_, false) => Why::Partly,
@@ -136,6 +142,18 @@ fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator
     let text = |name: &str, args: &'t [Arg]| if ONLY_TEXT.contains(&name) { args } else { args.get(..1).unwrap_or(args) };
     let calls: Vec<_> = calls.collect();
     start.into_iter().chain(calls).map(move |(name, method, args)| (name, method, text(name, args)))
+}
+
+/// The call that `chain` starts with, when it is to a function of the app that passes a parameter to a text builder: as
+/// [`text_calls`] gives one, with the arguments for such parameters. Not one that `text_calls` gives already.
+fn helper_call<'t>(tree: &'t Tree, words: &Words, helpers: &Helpers, chain: &'t Chain) -> Option<(&'t str, bool, Vec<&'t Arg>)> {
+    let Start::Function { name, function: Some(f), args } = &chain.start else { return None };
+    if words.is_method(name) && starts_with_method(tree, name, Some(*f)) {
+        return None;
+    }
+    let text = helpers.text(*f, args);
+    let method = tree.functions.get(*f)?.kind == Kind::Method;
+    (!text.is_empty()).then_some((name.as_str(), method, text))
 }
 
 /// Whether a chain that starts with a call to `name` starts with a method, not with a function of the app of that name.
@@ -243,15 +261,83 @@ mod tests {
         assert_eq!(l.calls, 2);
     }
 
-    /// A helper that is named as a builder is one all the same: what it is given isn't followed yet (#19).
+    /// A function named as a method is no method: what it is given is text only because it passes it to `text`.
     #[test]
-    fn a_label_function_of_the_app_is_no_builder() {
+    fn a_label_function_of_the_app_is_followed_as_any_other() {
         let (_, l) = listing(concat!(
             "use rune::{El, text};\nimpl Badge { fn label(self) -> &'static str { \"b\" } }\n",
             "fn label(s: &str) -> El { text(s) }\nfn v() -> El { label(\"Mine\") }",
         ));
-        assert!(l.literals.is_empty(), "{:?}", l.literals);
-        assert_eq!(l.not_read.len(), 1);
+        let found: Vec<(&str, bool, &str)> = l.literals.iter().map(|l| (l.builder.as_str(), l.method, l.value.as_str())).collect();
+        assert_eq!(found, [("label", false, "Mine")]);
+        assert_eq!(l.not_read, []);
+    }
+
+    /// The literals of `text`, and how many arguments weren't read.
+    fn through(text: &str) -> (Vec<String>, usize) {
+        let text = format!("use rune::{{El, col, row, text}};\n{text}");
+        (literals(&text), listing(&text).1.not_read.len())
+    }
+
+    #[test]
+    fn a_literal_given_to_a_helpers_text_parameter_is_listed() {
+        let helper = "fn t(id: &str, s: &str) -> El { row().key(id).child(text(s).font(body())) }\n";
+        assert_eq!(through(&format!("{helper}fn v() -> El {{ row().child(t(\"id\", \"Save\")) }}")), (vec!["3:36 t Save".into()], 0));
+        // Each argument is read as a builder's is: the branches of an `if` are text, and a variable isn't followed.
+        let (found, not_read) = through(&format!("{helper}fn v(o: bool) -> El {{ t(\"id\", if o {{ \"On\" }} else {{ \"Off\" }}) }}"));
+        assert_eq!((found, not_read), (vec!["3:38 t On".into(), "3:52 t Off".into()], 1));
+        assert_eq!(through(&format!("{helper}fn v() -> El {{ t(\"id\", NAME) }}")), (vec![], 1));
+    }
+
+    #[test]
+    fn a_helper_may_be_a_closure_a_method_or_call_another_helper() {
+        assert_eq!(through("fn v() -> El { let t = |s| text(s); row().child(t(\"Save\")) }"), (vec!["2:51 t Save".into()], 0));
+        let chained = "fn t(s: &str) -> El { text(&s) }\nfn h(s: &str) -> El { t(s).label(s) }\nfn v() -> El { h(\"Save\") }";
+        assert_eq!(through(chained), (vec!["4:18 h Save".into()], 0));
+        // `row().badge("New")` isn't seen, so what the method is given isn't all known.
+        let method = "impl App { fn badge(&self, s: &str) -> El { text(s) } }\nfn v(a: &App) -> El { row().child(a.badge(\"New\")) }";
+        assert_eq!(through(method), (vec!["3:43 badge New".into()], 1));
+    }
+
+    #[test]
+    fn a_parameter_in_another_type_is_the_same_text() {
+        for body in ["text(s.into())", "text(String::from(s))", "let s = s.into(); let n = s.len(); text(s).key(n)"] {
+            let text = format!(
+                "fn t(s: impl Into<String>) -> El {{ {body} }}\nfn h(s: &str) -> El {{ t(s.to_string()) }}\nfn v() -> El {{ h(\"Save\") }}"
+            );
+            assert_eq!(through(&text), (vec!["4:18 h Save".into()], 0), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_calls_itself_ends() {
+        assert_eq!(through("fn t(s: &str) -> El { if x() { t(s) } else { text(s) } }\nfn v() -> El { t(\"A\") }").0, ["3:18 t A"]);
+    }
+
+    /// Each has `"Save"` given to a parameter that isn't known to reach `text` as it is.
+    #[test]
+    fn a_parameter_that_is_changed_or_a_helper_passed_by_name_is_not_followed() {
+        for helper in [
+            "fn t(s: &str) -> El { let s = s.trim(); text(s) }",
+            "fn t(mut s: String) -> El { s.push('x'); text(s) }",
+            "fn t(s: &mut String) -> El { s.push('x'); text(s) }",
+            "fn t(s: &str) -> El { text(s.trim()) }",
+            "fn t(s: &str) -> El { row().children(names().map(|s| text(s))) }",
+            "fn t(s: &str) -> El { text(s) }\nfn all() -> El { row().children(names().map(t)) }",
+        ] {
+            let (found, not_read) = through(&format!("{helper}\nfn v() -> El {{ t(\"Save\") }}"));
+            assert_eq!((found, not_read), (vec![], 1), "{helper}");
+        }
+    }
+
+    /// `text(s)` stays an argument that isn't read while a call of the helper may be out of sight.
+    #[test]
+    fn a_helper_without_a_known_call_is_not_read() {
+        assert_eq!(through("fn t(s: &str) -> El { text(s) }"), (vec![], 1));
+        let in_a_test = "fn t(s: &str) -> El { text(s) }\n#[cfg(test)]\nmod tests { use super::*; fn p() -> El { t(\"T\") } }";
+        assert_eq!(through(in_a_test), (vec![], 1));
+        let two = "mod a { fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(\"A\") } }\nmod b { fn t(s: &str) -> El { row() } }";
+        assert_eq!(through(two), (vec!["3:18 t A".into()], 1));
     }
 
     #[test]

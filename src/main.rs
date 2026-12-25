@@ -4,6 +4,7 @@ mod catalogs;
 mod change;
 mod comments;
 mod config;
+mod helpers;
 mod json;
 mod roles;
 mod rules;

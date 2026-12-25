@@ -17,6 +17,19 @@ pub fn view(s: &State) -> El {
         .child(text("mek")) // i18n-ok(untranslated-text): the product's name, the same in every language
         // Given to code that isn't followed: counted, not a finding.
         .child(text(tr!("inbox.empty")))
+        // Given to a function of the app that passes it to `text`: a key is one there too.
+        .child(hint(I18N.text(Key::named(KEYS, "inbox.hint"))))
+        // Given to one that changes it first: not followed.
+        .child(shout("Saved"))
+}
+
+fn hint(s: &str) -> El {
+    text(s).font(small())
+}
+
+fn shout(s: &str) -> El {
+    let s = s.to_uppercase();
+    text(s)
 }
 
 #[cfg(test)]

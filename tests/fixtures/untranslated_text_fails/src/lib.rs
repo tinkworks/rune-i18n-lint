@@ -17,4 +17,10 @@ pub fn view(s: &State) -> El {
         // i18n-ok(untranslated-text): a silencer with a line of code under it silences nothing
         .child(text("→"))
         .child(text("Saved")) // i18n-ok(untranslated-txt): a rule that isn't there
+        // Given to a function of the app that passes it to `text`.
+        .child(hint("Try another word"))
+}
+
+fn hint(s: &str) -> El {
+    text(s).font(small())
 }

@@ -30,12 +30,12 @@ What `untranslated-text` passes over, each counted in the summary:
   wherever that call stands in the argument, except inside a macro it doesn't read (see below). It is known by that
   call, not by how the literal looks;
 - a literal that decides which text, and isn't it: a `match` pattern, a condition, a comparison. One inside code it doesn't
-  follow (`t(if s.k == "a" { … })`) isn't counted;
+  follow (`tidy(if s.k == "a" { … })`) isn't counted;
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
   (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
-- a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
-  macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what
+- a literal given to code it doesn't follow: a function or method in the argument (`text(tidy("Save"))`,
+  `names.get("save")`), a macro other than `format!`, `format_args!` and `concat!` (`tr!("save")`), a closure. `--not-read` lists each with what
   it was given to;
 - code only compiled for tests.
 
@@ -75,9 +75,21 @@ What happens to a literal:
 | in each branch of an `if` or a `match` that is the argument | listed; the argument also counts as not read in part |
 | in `format!` or another macro whose arguments are expressions | listed, with the macro's name; the argument counts as not read in part |
 | in a constant or a variable: `text(SAVE)` | not listed; the argument counts as not read (tinkworks/rune-a11y-lint#18) |
-| given to a helper that passes it to `text`: `t("Save")` | not listed; `text(s)` in the helper counts as not read (#19) |
+| given to a helper that passes it to `text`: `t("Save")` | listed, as given to `t`; see below |
 | in a macro whose arguments aren't expressions | not read; stderr names the macro |
 | in code only compiled for tests (`#[cfg(test)]`) | not listed; counted |
+
+A helper is a function of the app, or a closure held by a variable, that returns an element and passes a parameter to a text
+builder or to another helper, as it is or only in another type:
+
+```rust
+fn t(s: impl Into<String>) -> El { let s = s.into(); text(s).font(body()) }
+```
+
+What a call gives that parameter is then read as a text builder's argument is, and the call counts as one of a text
+builder. A parameter isn't followed when the helper changes it (`text(s.trim())`, `mut s`, `&mut String`), gives its name to
+something else, or is itself passed by name (`.map(t)`). `text(s)` in the helper counts as not read unless every call of
+the helper is known and one is outside tests.
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and
@@ -102,7 +114,8 @@ A change that touches no `.rs` file and no catalog under the root adds nothing: 
 `.rs` file is exit code 2.
 
 What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
-change doesn't touch, is taken for Rune's. Files that git ignores are never part of a change.
+change doesn't touch, is taken for Rune's. And a helper in such a file isn't known, so `t("Save")` in a changed view is a
+finding only without `--base`. Files that git ignores are never part of a change.
 
 On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
 right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
@@ -130,15 +143,17 @@ These it doesn't see, and doesn't count:
   behind a link to a directory, or named by `include!`;
 - text given to another builder of Rune's that `--config` doesn't name (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
   of another crate (`Cell::text("OK")`);
-- a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`.
+- a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`;
+- text given to a helper that doesn't return an element itself (`-> Option<El>`), or to a method of the app called on an
+  element: `row().badge("New")`.
 
-On mek's `app` crate (mek at `888e6b4`, 38 files, 15,865 lines) it finds 99 untranslated texts among 118 literals from
-173 calls of text builders; 16 literals have no letter, 3 are given to code it doesn't follow (a closure, and two
-`.join()` separators), 114 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. mek doesn't use
-`rune-i18n`, so it has no keys. Of 50 findings taken evenly (every 99/50th), 49 are text of the interface; 1 is arguably
-wrong: the label of a demo search result that is a change's title (`surfaces/search.rs:126`), content rather than
-interface text. That is 2 %. A run takes 0.27 to 0.34 s over five runs: a release build on a 4-vCPU Intel Xeon at
-2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's checkout.
+On mek's `app` crate (mek at `eddb23b`, 38 files, 15,865 lines) it finds 449 untranslated texts among 551 literals from
+755 calls of text builders and helpers; 92 literals have no letter, 1 is like an identifier, 9 are given to code it doesn't
+follow, 430 arguments aren't read, 147 of those in part, and 1 macro definition isn't read. mek doesn't use `rune-i18n`, so
+it has no keys. Of 50 findings taken evenly, 44 are text of the interface; 6 are arguably wrong: the content of mek's sample
+data (an issue's text, a review comment, a change's title, a task, a line of code, an agent's name), which the app would show
+as it comes. That is 12 %. A run takes 0.15 s, the median of 11 runs of a release build on a 4-vCPU Intel Xeon at 2.30 GHz (Linux
+VM), 2026-12-25, `time rune-i18n-lint app` in mek's checkout.
 
 ## What it will answer
 
