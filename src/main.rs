@@ -6,6 +6,7 @@ mod comments;
 mod config;
 mod helpers;
 mod json;
+mod lookups;
 mod macros;
 mod roles;
 mod rules;
@@ -49,7 +50,8 @@ struct Cli {
     /// included, compared with the last commit that REV and HEAD share
     #[arg(long, value_name = "REV", conflicts_with_all = ["strings", "not_read"])]
     base: Option<String>,
-    /// A TOML file that names the text builders, instead of Rune's: `builders = ["text"]`, `methods = ["label"]`
+    /// A TOML file that names the text builders, instead of Rune's: `builders = ["text"]`, `methods = ["label"]`, and the
+    /// lookups of the app's own catalog: `lookups = [{ method = "text", key = 0, from = "k::*" }]`
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 }
@@ -86,7 +88,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     }
     unread(&tree);
     if let Some(checked) = &checked {
-        summary(&tree, &listing, checked, false);
+        summary(&tree, words, &listing, checked, false);
         return Ok(if checked.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) });
     }
     eprintln!(
@@ -100,6 +102,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
         listing.in_tests,
         tree.unread.len(),
     );
+    looked_up(words, &listing);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -141,7 +144,7 @@ fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
     unread(&tree);
     let new = checked.findings.len();
     eprintln!("since {}, in the changed files and catalogs only; {} more findings there aren't new", change.base(), all - new);
-    summary(&tree, &listing, &checked, true);
+    summary(&tree, words, &listing, &checked, true);
     Ok(if new == 0 { ExitCode::SUCCESS } else { ExitCode::from(FOUND) })
 }
 
@@ -163,6 +166,13 @@ fn print(out: &str) -> bool {
 fn unread(tree: &Tree) {
     for u in &tree.unread {
         eprintln!("{}: not read: the arguments of `{}!` aren't expressions", tree.show(&u.place), u.name);
+    }
+}
+
+/// How many arguments the lookups of the `--config` file give, when it names any.
+fn looked_up(words: &Words, listing: &Listing) {
+    if !words.lookups.is_empty() {
+        eprintln!("from a catalog: {} arguments, by the lookups that --config names", listing.from_catalog);
     }
 }
 
@@ -206,7 +216,7 @@ fn findings(checked: &AllChecked) -> String {
 }
 
 /// What was found, what wasn't checked and what wasn't read, each counted.
-fn summary(tree: &Tree, listing: &Listing, checked: &AllChecked, base: bool) {
+fn summary(tree: &Tree, words: &Words, listing: &Listing, checked: &AllChecked, base: bool) {
     let partly = partly(listing);
     let count = |role: fn(&Role) -> bool| listing.literals.iter().filter(|l| role(&l.role)).count();
     eprintln!(
@@ -228,6 +238,7 @@ fn summary(tree: &Tree, listing: &Listing, checked: &AllChecked, base: bool) {
         listing.not_read.len(),
         tree.unread.len(),
     );
+    looked_up(words, listing);
     for path in &checked.found.others {
         eprintln!("{}: not read: isn't a list of rune-i18n's languages", path.display());
     }

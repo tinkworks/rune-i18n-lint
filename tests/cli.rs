@@ -174,8 +174,8 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
         stderr(&out),
         definitions
             + concat!(
-                "0 findings, 1 silenced, among 15 string literals from 16 text builder calls in 1 files\n",
-                "not checked: 6 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
+                "0 findings, 1 silenced, among 16 string literals from 17 text builder calls in 1 files\n",
+                "not checked: 6 catalog keys, 1 literals that decide which text, 2 like an identifier, 5 without a letter, 1 in test code\n",
                 "not read: 2 literals given to code that isn't followed, 11 arguments (10 of them in part), 2 macros\n",
                 "no catalog (`locales.json`) there: no key and no translation was checked\n",
             )
@@ -183,7 +183,7 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
     let listed = run(&["tests/fixtures/untranslated_text_passes", "--not-read"]);
     let listed = stdout(&listed);
     let given: Vec<&str> = listed.lines().filter(|l| l.contains(": given to ")).collect();
-    let expected = [format!("{at}:35:25: text: \"inbox.empty\": given to `tr!`"), format!("{at}:36:27: text: \"Saved\": given to `loud!`")];
+    let expected = [format!("{at}:36:25: text: \"inbox.empty\": given to `tr!`"), format!("{at}:37:27: text: \"Saved\": given to `loud!`")];
     assert_eq!(given, expected);
 }
 
@@ -250,6 +250,33 @@ fn a_config_names_the_text_builders() {
     assert!(stderr(&out).contains("0 findings, 1 silenced, among 4 string literals from 4 text builder calls"), "{}", stderr(&out));
     // Without the config, nothing there is a text builder.
     assert_eq!(run(&["tests/fixtures/renamed_passes"]).status.code(), Some(2));
+}
+
+/// The catalog isn't `rune-i18n`'s: only the config says that `c.text(k::ADD_TODO)` is a lookup in it.
+#[test]
+fn a_config_names_the_lookups_of_an_own_catalog() {
+    let root = "tests/fixtures/own_catalog";
+    let config = ["--config", "tests/fixtures/own_catalog.toml"];
+    let line = "from a catalog: 3 arguments, by the lookups that --config names\n";
+
+    let out = run(&[root, config[0], config[1]]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()), "{}", stderr(&out));
+    let why = stderr(&out);
+    assert!(why.contains(line) && why.contains("code that isn't followed, 0 arguments (0 of them in part)"), "{why}");
+    let out = run(&[root, "--not-read", config[0], config[1]]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()), "{}", stderr(&out));
+    assert!(stderr(&out).contains(line) && stderr(&out).contains("; 0 arguments not read"), "{}", stderr(&out));
+
+    let out = run(&[root, "--not-read"]);
+    let at = "tests/fixtures/own_catalog/src/lib.rs";
+    let expected = [
+        format!("{at}:17:21: text: c.text(k::ADD_TODO): no string literal in it\n"),
+        format!("{at}:18:21: text: c.text(k::CLEAR_DONE): no string literal in it\n"),
+        format!("{at}:18:50: label: c.text(k::CLEAR_DONE): no string literal in it\n"),
+    ];
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), expected.concat()));
+    let why = stderr(&out);
+    assert!(why.contains("; 3 arguments not read") && !why.contains("from a catalog"), "{why}");
 }
 
 #[test]

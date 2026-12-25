@@ -1,4 +1,5 @@
-//! Which functions and methods take text a person reads: Rune's, or those a `--config` file names.
+//! Which functions and methods take text a person reads: Rune's, or those a `--config` file names. And the lookups of the
+//! app's own catalog, which only that file names.
 
 use std::path::Path;
 
@@ -6,24 +7,28 @@ use rune_a11y_lint::Names;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
+use crate::lookups::{Call, Lookup};
+
 /// Rune's builder whose argument is text a person reads.
 const BUILDERS: &[&str] = &["text"];
 /// Rune's methods whose argument is text a person reads or hears.
 const METHODS: &[&str] = &["label", "help", "placeholder", "description"];
 
-/// The text builders.
+/// The text builders, and the lookups that give them text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Words {
     /// Functions of the library: `text("Save")`.
     pub(crate) builders: Vec<String>,
     /// Methods: `.label("Save")`.
     pub(crate) methods: Vec<String>,
+    /// Of the app's own catalog: `c.text(k::SAVE)`.
+    pub(crate) lookups: Vec<Lookup>,
 }
 
 impl Default for Words {
     fn default() -> Self {
         let list = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect();
-        Words { builders: list(BUILDERS), methods: list(METHODS) }
+        Words { builders: list(BUILDERS), methods: list(METHODS), lookups: Vec::new() }
     }
 }
 
@@ -42,7 +47,14 @@ impl Words {
             let list = match name.get_ref().as_ref() {
                 "builders" => &mut words.builders,
                 "methods" => &mut words.methods,
-                other => return Err((name.span().start, format!("`{other}` isn't known: the names are `builders` and `methods`"))),
+                "lookups" => {
+                    words.lookups = lookups(value)?;
+                    continue;
+                }
+                other => {
+                    let why = format!("`{other}` isn't known: the names are `builders`, `methods` and `lookups`");
+                    return Err((name.span().start, why));
+                }
             };
             *list = names(value)?;
         }
@@ -81,6 +93,55 @@ fn names(value: &Spanned<DeValue<'_>>) -> Result<Vec<String>, (usize, String)> {
     list.iter().map(name).collect()
 }
 
+/// The lookups that `value` lists.
+fn lookups(value: &Spanned<DeValue<'_>>) -> Result<Vec<Lookup>, (usize, String)> {
+    let why = "isn't a list of lookups: `[{ method = \"text\", key = 0 }]`";
+    let list = value.get_ref().as_array().ok_or_else(|| (value.span().start, why.to_string()))?;
+    list.iter().map(lookup).collect()
+}
+
+/// `{ method = "text", key = 0, from = "k::*" }`, or with `function = "Catalog::text"`. Without `key` it is the first
+/// argument.
+fn lookup(value: &Spanned<DeValue<'_>>) -> Result<Lookup, (usize, String)> {
+    let at = value.span().start;
+    let table = value.get_ref().as_table().ok_or_else(|| (at, "isn't a lookup: `{ method = \"text\", key = 0 }`".to_string()))?;
+    let (mut calls, mut key, mut from) = (Vec::new(), 0, None);
+    for (name, value) in table {
+        let wrong = |why: &str| (value.span().start, why.to_string());
+        let text = value.get_ref().as_str();
+        match name.get_ref().as_ref() {
+            "method" => {
+                let method = text.filter(|m| syn::parse_str::<syn::Ident>(m).is_ok());
+                calls.push(Call::Method(method.ok_or_else(|| wrong("isn't the name of a method, such as `\"text\"`"))?.to_string()));
+            }
+            "function" => {
+                calls.push(Call::Function(text.and_then(path).ok_or_else(|| wrong("isn't a function, such as `\"Catalog::text\"`"))?));
+            }
+            "key" => {
+                let number = value.get_ref().as_integer().and_then(|n| usize::from_str_radix(n.as_str(), n.radix()).ok());
+                key = number.ok_or_else(|| wrong("isn't the number of an argument, from 0"))?;
+            }
+            "from" => {
+                let before = text.and_then(|t| t.strip_suffix("::*")).and_then(path);
+                from = Some(before.ok_or_else(|| wrong("isn't where the keys are, such as `\"k::*\"`"))?);
+            }
+            other => {
+                let why = format!("`{other}` isn't known: a lookup has `method` or `function`, `key` and `from`");
+                return Err((name.span().start, why));
+            }
+        }
+    }
+    match (calls.pop(), calls.is_empty()) {
+        (Some(call), true) => Ok(Lookup { call, key, from }),
+        _ => Err((at, "a lookup needs a `method` or a `function`, and not both".to_string())),
+    }
+}
+
+/// The names in `Catalog::text`.
+fn path(written: &str) -> Option<Vec<String>> {
+    written.split("::").map(|name| syn::parse_str::<syn::Ident>(name).ok().map(|_| name.to_string())).collect()
+}
+
 /// The line of the byte `at`, from 1.
 fn line(text: &str, at: usize) -> usize {
     text.bytes().take(at).filter(|b| *b == b'\n').count() + 1
@@ -100,6 +161,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_has_a_call_a_key_and_where_keys_are() {
+        let text = concat!(
+            "lookups = [\n  { method = \"text\" },\n  { method = \"text_in\", key = 1, from = \"i18n::k::*\" },\n",
+            "  { function = \"Catalog::text\", key = 1 },\n]\n",
+        );
+        let words = Words::parse(text).expect("it parses");
+        assert_eq!(
+            words.lookups,
+            [
+                Lookup { call: Call::Method("text".into()), key: 0, from: None },
+                Lookup { call: Call::Method("text_in".into()), key: 1, from: Some(vec!["i18n".into(), "k".into()]) },
+                Lookup { call: Call::Function(vec!["Catalog".into(), "text".into()]), key: 1, from: None },
+            ]
+        );
+        assert_eq!(Words { lookups: Vec::new(), ..words }, Words::default());
+        assert_eq!(Words::parse("[[lookups]]\nmethod = \"text\"").map(|w| w.lookups.len()), Ok(1));
+    }
+
+    #[test]
     fn a_mistake_is_an_error_at_its_line() {
         for (text, at, why) in [
             ("\nmethod = [\"a\"]", 2, "`method` isn't known"),
@@ -108,6 +188,15 @@ mod tests {
             ("methods = [1]", 1, "isn't the name"),
             ("methods = []\nbuilders = []", 1, "names no text builder"),
             ("\n\nmethods = [", 3, ""),
+            ("lookups = \"text\"", 1, "isn't a list of lookups"),
+            ("lookups = [\n\"text\"]", 2, "isn't a lookup"),
+            ("[[lookups]]\nkey = 0", 1, "needs a `method`"),
+            ("[[lookups]]\nmethod = \"a\"\nfunction = \"b\"", 1, "not both"),
+            ("[[lookups]]\nmethod = \"C::text\"", 2, "isn't the name of a method"),
+            ("[[lookups]]\nfunction = \"C::\"", 2, "isn't a function"),
+            ("[[lookups]]\nmethod = \"a\"\nkey = -1", 3, "isn't the number"),
+            ("[[lookups]]\nmethod = \"a\"\nfrom = \"k\"", 3, "isn't where the keys are"),
+            ("[[lookups]]\nmethod = \"a\"\narg = 1", 3, "`arg` isn't known"),
         ] {
             let (byte, said) = Words::parse(text).expect_err(text);
             assert!(line(text, byte) == at && said.contains(why), "{text:?}: {byte} {said}");

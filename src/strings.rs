@@ -7,6 +7,7 @@ use syn::Expr;
 
 use crate::config::Words;
 use crate::helpers::Helpers;
+use crate::lookups;
 use crate::macros::Macros;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
@@ -86,6 +87,8 @@ pub(crate) struct Listing {
     pub(crate) in_tests: usize,
     /// String literals in an argument that decide which text it is. The reader leaves them out, so `literals` has none.
     pub(crate) deciding: usize,
+    /// Arguments that are nothing but lookups in the app's own catalog, each with its key in sight. `not_read` has none.
+    pub(crate) from_catalog: usize,
 }
 
 /// Every string literal given to one of the text builders `words` in `tree`, there or through a function's parameter, and
@@ -96,6 +99,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     let mut not_read = BTreeMap::new();
     let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
+    let mut from_catalog = BTreeSet::new();
     let mut listing = Listing::default();
     let given = tree.chains.iter().flat_map(|c| text_calls(tree, words, c).flat_map(move |(_, _, args)| args.iter().map(move |a| (c, a))));
     let helpers = Helpers::of(tree, whole, given);
@@ -111,7 +115,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros, &words.lookups));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());
@@ -141,6 +145,10 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
                     };
                     literals.entry(key(&s.place)).or_insert(literal);
                 }
+                if parsed.as_ref().is_some_and(|e| lookups::gives(e, &words.lookups)) {
+                    from_catalog.insert(key(&arg.place));
+                    continue;
+                }
                 let why = match (&arg.kind, arg.strings.is_empty()) {
                     (ArgKind::Text(_), _) => continue,
                     (_, true) if helpers.read_at_calls(tree, chain, arg) => continue,
@@ -155,6 +163,7 @@ pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     listing.literals = literals.into_values().collect();
     listing.by_hand = by_hand.into_values().collect();
     listing.deciding = deciding.len();
+    listing.from_catalog = from_catalog.len();
     listing.not_read = not_read.into_values().collect();
     listing
 }
@@ -490,7 +499,7 @@ mod tests {
 
     #[test]
     fn the_names_of_a_config_replace_runes() {
-        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()] };
+        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()], ..Words::default() };
         let text = concat!(
             "use rune::{El, headline, text};\nfn v(b: B) -> El {\n",
             "headline(\"H\", \"id\").caption(\"C\").label(\"L\").child(text(\"T\")).child(Badge::new(\"id\").caption(\"B\")) }",
@@ -499,6 +508,19 @@ mod tests {
         let l = list(&tree, &words, true);
         let found: Vec<(&str, bool, &str)> = l.literals.iter().map(|l| (l.builder.as_str(), l.method, l.value.as_str())).collect();
         assert_eq!(found, [("headline", false, "H"), ("caption", true, "C"), ("caption", true, "B")]);
+    }
+
+    #[test]
+    fn what_a_lookup_gives_a_helper_is_from_the_catalog() {
+        let lookup = lookups::Lookup { call: lookups::Call::Method("text".into()), key: 0, from: None };
+        let words = Words { lookups: vec![lookup], ..Words::default() };
+        let text = view("row().child(hint(c.text(k::SAVE))).child(hint(c.text(\"save\"))).child(hint(\"Save\"))");
+        let text = format!("{text}\nfn hint(s: String) -> El {{ text(s) }}");
+        let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text)], &words.names()).expect("it parses");
+        let l = list(&tree, &words, true);
+        let found: Vec<(&str, &Role)> = l.literals.iter().map(|l| (l.value.as_str(), &l.role)).collect();
+        assert_eq!(found, [("save", &Role::Key), ("Save", &Role::Text { template: false })]);
+        assert_eq!((l.from_catalog, l.not_read.len()), (2, 0));
     }
 
     #[test]
