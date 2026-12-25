@@ -1,6 +1,7 @@
 //! The rules, on the literals [`crate::strings::list`] found, and the comments that silence them.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use rune_a11y_lint::Tree;
 
@@ -9,8 +10,14 @@ use crate::roles::Role;
 use crate::strings::{Listing, Literal};
 
 pub(crate) const UNTRANSLATED_TEXT: &str = "untranslated-text";
-/// Every rule, by the name a finding and `// i18n-ok(<rule>): <why>` give it.
+/// The rules on the catalogs, in [`crate::catalogs`]. No comment silences them: JSON has none.
+pub(crate) const PLACEHOLDER_MISMATCH: &str = "placeholder-mismatch";
+pub(crate) const MISSING_KEY: &str = "missing-key";
+pub(crate) const UNUSED_KEY: &str = "unused-key";
+/// Every rule that `// i18n-ok(<rule>): <why>` can silence.
 pub(crate) const RULES: &[&str] = &[UNTRANSLATED_TEXT];
+/// Every rule it can't.
+pub(crate) const CATALOG_RULES: &[&str] = &[PLACEHOLDER_MISMATCH, MISSING_KEY, UNUSED_KEY];
 /// What a finding about a silencing comment itself is named.
 pub(crate) const SILENCER: &str = "i18n-ok";
 
@@ -18,8 +25,7 @@ pub(crate) const SILENCER: &str = "i18n-ok";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Finding {
     pub(crate) rule: &'static str,
-    /// An index into [`Tree::files`].
-    pub(crate) file: usize,
+    pub(crate) file: PathBuf,
     pub(crate) line: usize,
     /// In characters, from 1.
     pub(crate) column: usize,
@@ -44,6 +50,7 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
     let silencers: Vec<Vec<Silencer>> = tree.files.iter().map(|f| comments::silencers(&f.text)).collect();
     let pardons: Vec<Vec<Option<usize>>> =
         tree.files.iter().zip(&silencers).map(|(f, found)| pardons(&f.text, found, UNTRANSLATED_TEXT)).collect();
+    let path = |file: usize| tree.files.get(file).map_or_default(|f| f.path.clone());
     let mut used = HashSet::new();
     let mut checked = Checked::default();
     for l in &listing.literals {
@@ -70,20 +77,27 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
             }
             None => format!("{} is written in the code, not taken from a catalog", shown(l)),
         };
-        checked.findings.push(Finding { rule: UNTRANSLATED_TEXT, file, line: l.place.line, column: l.place.column, message });
+        checked.findings.push(Finding { rule: UNTRANSLATED_TEXT, file: path(file), line: l.place.line, column: l.place.column, message });
     }
     for (file, found) in silencers.iter().enumerate() {
         for (_, s) in found.iter().enumerate().filter(|(at, _)| !used.contains(&(file, *at))) {
             let message = if RULES.contains(&s.rule.as_str()) {
                 format!("`i18n-ok({})` silences nothing here: remove it", s.rule)
+            } else if CATALOG_RULES.contains(&s.rule.as_str()) {
+                format!("no comment silences `{}`: its findings are in a catalog", s.rule)
             } else {
                 format!("no rule is named `{}`: the rules are {}", s.rule, RULES.join(", "))
             };
-            checked.findings.push(Finding { rule: SILENCER, file, line: s.line, column: s.column, message });
+            checked.findings.push(Finding { rule: SILENCER, file: path(file), line: s.line, column: s.column, message });
         }
     }
-    checked.findings.sort_by_key(|f| (f.file, f.line, f.column));
+    sort(&mut checked.findings);
     checked
+}
+
+/// By file, line and column.
+pub(crate) fn sort(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
 }
 
 /// `"Save" given to .label()`, `"{} unread" in format!, given to text()`.
@@ -250,7 +264,8 @@ mod tests {
             "// i18n-ok(untranslated-text): not above the text: a line of code is between\n",
             "let k = 1;\n",
             "row().child(text(\"→\")) // i18n-ok(untranslated-text): no letter, nothing to silence\n",
-            "    .child(text(\"Saved\")) // i18n-ok(untranslated-txt): a typo",
+            "    .child(text(\"Saved\")) // i18n-ok(untranslated-txt): a typo\n",
+            "    // i18n-ok(unused-key): a rule on the catalogs",
         ));
         assert_eq!(
             findings(&text),
@@ -259,6 +274,7 @@ mod tests {
                 "5:24 i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it",
                 "6:17 untranslated-text: \"Saved\" given to text() is written in the code, not taken from a catalog",
                 "6:27 i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text",
+                "7:5 i18n-ok: no comment silences `unused-key`: its findings are in a catalog",
             ]
         );
     }

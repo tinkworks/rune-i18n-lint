@@ -1,0 +1,1 @@
+{ "inbox.title": "受信箱", "inbox.from": "{{ name }}から", "inbox.unread.other": "未読{{count}}件" }

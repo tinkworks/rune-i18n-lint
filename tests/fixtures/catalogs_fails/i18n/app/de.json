@@ -1,0 +1,6 @@
+{
+  "inbox.title": "Eingang",
+  "inbox.from": "Von {{sender}}",
+  "inbox.invalid": "{n, plural, one {# Nachricht}",
+  "inbox.old": "Alter Eingang"
+}
