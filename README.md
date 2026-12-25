@@ -2,7 +2,7 @@
 
 Finds translation mistakes in [Rune](https://github.com/anomalyco/rune) views from their source, without building the app.
 
-**Status:** four rules on the views' source; none reads the catalogs yet. The plan is in [AGENTS.md](AGENTS.md).
+**Status:** four rules on the views' source and three on the catalogs. The plan is in [AGENTS.md](AGENTS.md).
 
 ## Use
 
@@ -21,6 +21,9 @@ from a catalog`. A summary goes to stderr: the findings, what wasn't checked and
 | `glued-sentence` | translated text joined with other pieces by `format!`, `format_args!`, `concat!` or `+`: `format!("{} {}", I18N.text(OPENED_BY), name)` |
 | `hand-plural` | text chosen by comparing with 1: `if n == 1 { … } else { … }`, `match n { 1 => …, _ => … }` |
 | `hand-format` | a number, date or list formatted without `rune-i18n`: `{:.2}` or `{:02}` in a template, `.format("%d/%m/%Y")`, `.join(", ")` |
+| `placeholder-mismatch` | a `{{name}}` in a translation that the source message lacks, or the reverse |
+| `missing-key` | a key a language has no message for, said once at the source's message; a key only a translation has |
+| `unused-key` | a key no string in the code names |
 
 What `untranslated-text` passes over, each counted in the summary:
 
@@ -42,8 +45,9 @@ block, the template of `format!` or `format_args!` and what is put into it, the 
 `.to_string()`, `.to_owned()`, `.into()`, `.into_owned()`, `.clone()`, `.unwrap_or()`, `String::from`, `Cow::from` and
 `Cow::Borrowed` give back.
 
-The other three look at the whole argument of a text builder, except at what only decides which text it is (a condition, a
-pattern) and inside a macro other than `format!`, `format_args!` and `concat!`. They know names and shapes, not types:
+`glued-sentence`, `hand-plural` and `hand-format` look at the whole argument of a text builder, except at what only decides
+which text it is (a condition, a pattern) and inside a macro other than `format!`, `format_args!` and `concat!`. They know
+names and shapes, not types:
 
 - `glued-sentence`: translated text is what a method named as one of `I18n`'s, with as many arguments, gives (`.text(key)`,
   `.format(key, args)`, `.plural(key, n)`), or any call given `Key::named` or `PluralKey::named`. Another piece is a
@@ -63,6 +67,21 @@ A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the findi
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
 rule that exists, is a finding of its own, named `i18n-ok`. A comment silences only the rule it
 names: a line with findings of two rules needs two comments, one above the other.
+
+The last three rules read the `rune-i18n` catalogs under the root: each directory with a `locales.json`, in the layers and
+languages that lists, the first of which is the source. So name the directory that holds both the catalog and all the code
+that uses it. Without a catalog there, the summary says that none was checked. What they pass over:
+
+- whether a message is valid ICU: Rune's codegen checks that. A message with an ICU argument that has a type
+  (`{n, plural, …}`), or whose source has one, isn't compared, and is counted; an ICU `{name}` is never compared;
+- a key that a variant of a language lacks and the language itself has: Rune shows `de`'s message in `de-AT`;
+- the forms of a plural (`items.one`, `items.few`): each language has its own, so only `items.other` must be there. Any form
+  may have `{{count}}`, and any but `other` may leave it out;
+- a key the code names in any string literal, in a macro (`tr!("inbox.title")`) or a test too, or puts together behind a
+  literal that ends at a separator: `format!("status.{s}")` uses every `status.` key. A key put together otherwise
+  (`format!("{group}.{name}")`), or named without a string (`tr!(inbox.title)`), is a finding all the same.
+
+No comment silences these three: JSON has none.
 
 `--strings` lists one literal a line, in the order of the files' paths and then as written:
 `src/ui.rs:14:16: label: "Save"`. A literal that is an argument of a macro says so:
@@ -110,16 +129,16 @@ miss mek's plurals by hand, each in a variable or a closure (`ui.rs:1208`, `surf
 ## What it will answer
 
 Rune has a translation library, `rune-i18n`: message catalogs, plurals, numbers, dates and lists for each language, and
-a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint reads the views' source, and
-will read the catalogs, so the same mistakes show before anything is built:
+a fake language (`en-XA`) that shows untranslated text once the app runs. rune-i18n-lint reads the views' source and the
+catalogs, so the same mistakes show before anything is built:
 
 - text a person reads, written in the code instead of a catalog: `text`, `.label()`, `.help()`, `.placeholder()`,
   `.description()` (built: `untranslated-text`);
 - a sentence glued together from pieces, which another language orders differently (built: `glued-sentence`);
 - a plural chosen by hand, `if n == 1` (built: `hand-plural`);
 - a number, date or list formatted by hand (built: `hand-format`);
-- a `{{name}}` in a translation that the source message doesn't have, or the other way round;
-- a key no code uses, and a key a language lacks.
+- a `{{name}}` in a translation that the source message doesn't have, or the other way round (built: `placeholder-mismatch`);
+- a key no code uses, and a key a language lacks (built: `unused-key`, `missing-key`).
 
 It won't say whether a translation is right, or whether it fits: the second needs the rendered app.
 
@@ -135,7 +154,7 @@ cargo build --release
 | --- | --- |
 | 0 | Every file it looks at (see above) was read and no rule found anything (`--strings`: the literals were listed, `--not-read`: what isn't read) |
 | 1 | At least one finding |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file that can't be read or parsed, which it names, or a list that couldn't be written |
+| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, or a list that couldn't be written |
 
 ## License
 

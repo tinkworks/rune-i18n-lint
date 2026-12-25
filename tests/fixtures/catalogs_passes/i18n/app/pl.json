@@ -1,0 +1,8 @@
+{
+  "inbox.title": "Odebrane",
+  "inbox.from": "Od: {{name}}",
+  "inbox.unread.one": "{{count}} nieprzeczytana",
+  "inbox.unread.few": "{{count}} nieprzeczytane",
+  "inbox.unread.many": "{{count}} nieprzeczytanych",
+  "inbox.unread.other": "{{count}} nieprzeczytanej"
+}

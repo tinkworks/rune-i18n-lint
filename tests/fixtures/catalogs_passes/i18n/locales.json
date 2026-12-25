@@ -1,0 +1,9 @@
+{
+  "layers": ["base", "app"],
+  "locales": [
+    { "id": "en", "tag": "en", "label": "English" },
+    { "id": "ja", "tag": "ja", "label": "日本語" },
+    { "id": "pl", "tag": "pl", "label": "Polski" },
+    { "id": "en-GB", "tag": "en-GB", "label": "English (UK)" }
+  ]
+}

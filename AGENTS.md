@@ -48,8 +48,10 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/shapes.rs`: what is done by hand in an argument (`glued-sentence`, `hand-plural`, `hand-format`), from the argument
   parsed with `syn`. `rune-i18n`'s methods are known by name and number of arguments.
 - `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, found by `src/comments.rs`.
+- `src/catalogs.rs`: finds and reads the `rune-i18n` catalogs under the root as Rune's `codegen` does, and the rules on them:
+  `placeholder-mismatch`, `missing-key`, `unused-key`. `src/json.rs`: JSON with the line and column of each key.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`. A rule has a fixture that fails (`<rule>_fails`, with `_` for
-  `-`) and one that passes (`<rule>_passes`).
+  `-`) and one that passes (`<rule>_passes`); the rules on the catalogs share `catalogs_fails` and `catalogs_passes`.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
 ## Next
@@ -63,7 +65,7 @@ In this order:
 3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes. Built, in the
    arguments of text builders.
 4. The catalogs: placeholders that differ between languages, missing keys, unused keys. Rune's codegen already rejects
-   invalid ICU messages and falls back to the source language for a missing key: don't check the first again.
+   invalid ICU messages and falls back to the source language for a missing key: don't check the first again. Built.
 5. Method names as configuration, with Rune's as the default, and `--base REV`: only what a change adds.
 6. A scoreboard against the `en-XA` language on a real app: text that stays unaccented there should be a finding here.
 7. `i18nLint()` in mek, then releases.
