@@ -92,7 +92,7 @@ fn shown(l: &Literal) -> String {
         Some((at, _)) => format!("{:?}...", &l.value[..at]),
         None => format!("{:?}", l.value),
     };
-    let builder = if l.builder == "text" { "text()".to_string() } else { format!(".{}()", l.builder) };
+    let builder = if l.method { format!(".{}()", l.builder) } else { format!("{}()", l.builder) };
     match &l.in_macro {
         Some(m) => format!("{value} in {m}!, given to {builder},"),
         None => format!("{value} given to {builder}"),
@@ -168,6 +168,7 @@ mod tests {
     use rune_a11y_lint::{Names, read_files};
 
     use super::*;
+    use crate::config::Words;
     use crate::strings;
 
     /// `line:column rule: message`, for each finding in `text`.
@@ -177,7 +178,7 @@ mod tests {
 
     fn checked(text: &str) -> (Tree, Checked) {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let checked = check(&tree, &strings::list(&tree));
+        let checked = check(&tree, &strings::list(&tree, &Words::default()));
         (tree, checked)
     }
 

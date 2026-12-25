@@ -16,6 +16,8 @@ proc-macro2 = { version = "1", default-features = false, features = ["span-locat
 syn = { version = "3", default-features = false, features = ["full", "parsing", "visit"] }
 # The reader of Rune views, shared with rune-a11y-lint. Not on crates.io: a commit of its main.
 rune-a11y-lint = { version = "0.1.0", git = "https://github.com/tinkworks/rune-a11y-lint", rev = "152b86dac696922654ca55a281489e0d4e74a1b0" }
+# Read the `--config` file. Only the parser: nothing is derived.
+toml = { version = "1", default-features = false, features = ["std", "parse"] }
 
 [lints.rust]
 unsafe_code = "forbid"

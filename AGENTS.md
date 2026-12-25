@@ -39,6 +39,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Map
 
 - `src/main.rs`: the command line. It must never exit with 0 without having checked something.
+- `src/change.rs`: `--base REV`: the files a change touches, now and before, from `git`, and which findings are new. It
+  knows no rule, so that rune-a11y-lint can take it.
+- `src/config.rs`: the names of the text builders: Rune's, or the `--config` file's.
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never
   here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
@@ -61,6 +64,7 @@ In this order:
 3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes.
 4. The catalogs: placeholders that differ between languages, missing keys, unused keys. Rune's codegen already rejects
    invalid ICU messages and falls back to the source language for a missing key: don't check the first again.
-5. Method names as configuration, with Rune's as the default, and `--base REV`: only what a change adds.
+5. Method names as configuration, with Rune's as the default, and `--base REV`: only what a change adds. Built, except
+   `--base` for the catalogs, which come with step 4.
 6. A scoreboard against the `en-XA` language on a real app: text that stays unaccented there should be a finding here.
 7. `i18nLint()` in mek, then releases.

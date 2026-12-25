@@ -1,6 +1,8 @@
 //! Finds translation mistakes in Rune views from their source, without building the app.
 
+mod change;
 mod comments;
+mod config;
 mod roles;
 mod rules;
 mod strings;
@@ -10,10 +12,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use rune_a11y_lint::{Names, Tree, read};
+use rune_a11y_lint::{Tree, read};
 
+use crate::change::{Change, Site};
+use crate::config::Words;
 use crate::roles::Role;
-use crate::rules::Checked;
+use crate::rules::{Checked, Finding};
 use crate::strings::Listing;
 
 /// At least one finding.
@@ -22,7 +26,7 @@ const FOUND: u8 = 1;
 const NO_ANSWER: u8 = 2;
 
 /// Finds text written in the code of a Rune app, given to `text`, `.label()`, `.help()`, `.placeholder()` and
-/// `.description()`, without building it.
+/// `.description()`, or to the builders a `--config` file names, without building it.
 #[derive(Parser)]
 #[command(name = "rune-i18n-lint", version)]
 struct Cli {
@@ -35,25 +39,35 @@ struct Cli {
     /// the literals given to code that isn't followed
     #[arg(long)]
     not_read: bool,
+    /// Report only what the change since REV adds, reading only the files it touches: the working tree, new files
+    /// included, compared with the last commit that REV and HEAD share
+    #[arg(long, value_name = "REV", conflicts_with_all = ["strings", "not_read"])]
+    base: Option<String>,
+    /// A TOML file that names the text builders, instead of Rune's: `builders = ["text"]`, `methods = ["label"]`
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let tree = match read(&cli.root, &Names::default()) {
-        Ok(tree) => tree,
+    match cli.config.as_deref().map_or_else(|| Ok(Words::default()), Words::read).and_then(|words| run(&cli, &words)) {
+        Ok(code) => code,
         Err(why) => {
             eprintln!("{why}\nrune-i18n-lint: nothing was checked");
-            return ExitCode::from(NO_ANSWER);
+            ExitCode::from(NO_ANSWER)
         }
-    };
-    let listing = strings::list(&tree);
+    }
+}
+
+/// Checks or lists what the command line asks for. An error is why there is no answer.
+fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
+    if let Some(rev) = &cli.base {
+        return added(cli, words, rev);
+    }
+    let tree = read(&cli.root, &words.names()).map_err(|why| why.to_string())?;
+    let listing = strings::list(&tree, words);
     if listing.calls == 0 {
-        eprintln!(
-            "{}: no text builder outside tests in {} files\nrune-i18n-lint: nothing was checked",
-            cli.root.display(),
-            tree.files.len()
-        );
-        return ExitCode::from(NO_ANSWER);
+        return Err(format!("{}: no text builder outside tests in {} files", cli.root.display(), tree.files.len()));
     }
     let checked = (!cli.strings && !cli.not_read).then(|| rules::check(&tree, &listing));
     let out = match &checked {
@@ -61,6 +75,64 @@ fn main() -> ExitCode {
         None if cli.not_read => not_read(&tree, &listing),
         None => literals(&tree, &listing),
     };
+    if !print(&out) {
+        return Ok(ExitCode::from(NO_ANSWER));
+    }
+    unread(&tree);
+    if let Some(checked) = &checked {
+        summary(&tree, &listing, checked);
+        return Ok(if checked.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) });
+    }
+    eprintln!(
+        "{} string literals from {} text builder calls in {} files; {} arguments not read, {} of them in part; \
+         {} literals in test code not listed; {} macros not read",
+        listing.literals.len(),
+        listing.calls,
+        tree.files.len(),
+        listing.not_read.len(),
+        partly(&listing),
+        listing.in_tests,
+        tree.unread.len(),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--base`: the findings in the files the change touches that weren't there before it.
+fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
+    let change = Change::since(&cli.root, rev)?;
+    // Not a pass by default: the diff was read, and git has Rust files there.
+    if change.files() == 0 {
+        eprintln!("{}: no .rs file there changed since {}: nothing is added", cli.root.display(), change.base());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let names = words.names();
+    let tree = change.now(&names)?;
+    let listing = strings::list(&tree, words);
+    let mut checked = rules::check(&tree, &listing);
+    // Without a finding there is none to have been there before.
+    let was = if checked.findings.is_empty() {
+        Vec::new()
+    } else {
+        let was = change.was(&names)?;
+        rules::check(&was, &strings::list(&was, words)).findings
+    };
+    let what = |f: &Finding| format!("{}: {}", f.rule, f.message);
+    let sites: Vec<Site> = checked.findings.iter().map(|f| Site { what: what(f), file: f.file, line: f.line }).collect();
+    let mut added = change.added(&was.iter().map(what).collect::<Vec<_>>(), &sites)?.into_iter();
+    let all = checked.findings.len();
+    checked.findings.retain(|_| added.next().unwrap_or(true));
+    if !print(&findings(&tree, &checked)) {
+        return Ok(ExitCode::from(NO_ANSWER));
+    }
+    unread(&tree);
+    let new = checked.findings.len();
+    eprintln!("since {}, in the changed files only; {} more findings there aren't new", change.base(), all - new);
+    summary(&tree, &listing, &checked);
+    Ok(if new == 0 { ExitCode::SUCCESS } else { ExitCode::from(FOUND) })
+}
+
+/// Writes `out` to stdout. Says so when it couldn't be written.
+fn print(out: &str) -> bool {
     // A reader that has seen enough (`| head`) closes the pipe: the exit code still answers. Any other failure, such as a
     // full disk, cuts the list short.
     let mut stdout = io::stdout().lock();
@@ -68,27 +140,21 @@ fn main() -> ExitCode {
         && e.kind() != io::ErrorKind::BrokenPipe
     {
         eprintln!("rune-i18n-lint: the list couldn't be written: {e}");
-        return ExitCode::from(NO_ANSWER);
+        return false;
     }
+    true
+}
+
+/// Names each macro that may hold text and wasn't read.
+fn unread(tree: &Tree) {
     for u in &tree.unread {
         eprintln!("{}: not read: the arguments of `{}!` aren't expressions", tree.show(&u.place), u.name);
     }
-    let partly = listing.not_read.iter().filter(|n| n.why == strings::Why::Partly).count();
-    if let Some(checked) = &checked {
-        summary(&tree, &listing, checked, partly);
-        return if checked.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) };
-    }
-    eprintln!(
-        "{} string literals from {} text builder calls in {} files; {} arguments not read, {partly} of them in part; \
-         {} literals in test code not listed; {} macros not read",
-        listing.literals.len(),
-        listing.calls,
-        tree.files.len(),
-        listing.not_read.len(),
-        listing.in_tests,
-        tree.unread.len(),
-    );
-    ExitCode::SUCCESS
+}
+
+/// How many arguments were read only in part.
+fn partly(listing: &Listing) -> usize {
+    listing.not_read.iter().filter(|n| n.why == strings::Why::Partly).count()
 }
 
 /// `src/ui.rs:12:20: untranslated-text: "Save" given to .label() is written in the code, not taken from a catalog`
@@ -102,7 +168,8 @@ fn findings(tree: &Tree, checked: &Checked) -> String {
 }
 
 /// What was found, what wasn't checked and what wasn't read, each counted.
-fn summary(tree: &Tree, listing: &Listing, checked: &Checked, partly: usize) {
+fn summary(tree: &Tree, listing: &Listing, checked: &Checked) {
+    let partly = partly(listing);
     let count = |role: fn(&Role) -> bool| listing.literals.iter().filter(|l| role(&l.role)).count();
     eprintln!(
         "{} findings, {} silenced, among {} string literals from {} text builder calls in {} files\n\
