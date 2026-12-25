@@ -4,12 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 
+use crate::config::Words;
 use crate::roles::{self, Role};
 
-/// The builder whose argument is text a person reads.
-const BUILDER: &str = "text";
-/// The methods whose argument is text a person reads or hears.
-const METHODS: &[&str] = &["label", "help", "placeholder", "description"];
+/// Rune's text builders that take nothing but text. Of any other, only the first argument is: `.placeholder("Find", color)`.
+const ONLY_TEXT: &[&str] = &["text", "label", "help", "description"];
 
 /// A string literal given to a text builder.
 #[derive(Debug, PartialEq, Eq)]
@@ -17,6 +16,8 @@ pub(crate) struct Literal {
     pub(crate) place: Place,
     /// `text`, or the method: `label`.
     pub(crate) builder: String,
+    /// Whether the builder is a method.
+    pub(crate) method: bool,
     pub(crate) value: String,
     /// The macro it is an argument of: `format`.
     pub(crate) in_macro: Option<String>,
@@ -66,14 +67,14 @@ pub(crate) struct Listing {
     pub(crate) deciding: usize,
 }
 
-/// Every string literal given to a text builder in `tree`, and every argument of one that isn't a literal.
-pub(crate) fn list(tree: &Tree) -> Listing {
+/// Every string literal given to one of the text builders `words` in `tree`, and every argument of one that isn't a literal.
+pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut literals = BTreeMap::new();
     let mut not_read = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
     for chain in &tree.chains {
-        for (builder, args) in text_calls(tree, chain) {
+        for (builder, method, args) in text_calls(tree, words, chain) {
             if chain.test {
                 listing.in_tests += args.iter().map(|a| a.strings.len()).sum::<usize>();
                 continue;
@@ -97,6 +98,7 @@ pub(crate) fn list(tree: &Tree) -> Listing {
                     let literal = Literal {
                         place: s.place.clone(),
                         builder: builder.to_string(),
+                        method,
                         value: s.value.clone(),
                         in_macro: s.in_macro.clone(),
                         role,
@@ -119,20 +121,21 @@ pub(crate) fn list(tree: &Tree) -> Listing {
     listing
 }
 
-/// The calls of `chain` that are text builders, each with the arguments that may be text.
-fn text_calls<'t>(tree: &Tree, chain: &'t Chain) -> impl Iterator<Item = (&'t str, &'t [Arg])> {
+/// The calls of `chain` that are text builders, each with whether it is a method and the arguments that may be text.
+fn text_calls<'t>(tree: &Tree, words: &Words, chain: &'t Chain) -> impl Iterator<Item = (&'t str, bool, &'t [Arg])> {
     let start = match &chain.start {
-        Start::Builder { name, args } if name == BUILDER => Some((name.as_str(), args.as_slice())),
+        Start::Builder { name, args } if words.is_builder(name) => Some((name.as_str(), false, args.as_slice())),
         // The reader knows a method by its name alone. When the app has a method `label` that returns an element, a chain
         // on something out of sight begins with that call: `Button::new("id").label("Save")`.
-        Start::Function { name, function, args } if METHODS.contains(&name.as_str()) && starts_with_method(tree, name, *function) => {
-            Some((name.as_str(), args.as_slice()))
+        Start::Function { name, function, args } if words.is_method(name) && starts_with_method(tree, name, *function) => {
+            Some((name.as_str(), true, args.as_slice()))
         }
         _ => None,
     };
-    let calls = chain.calls.iter().filter(|c| METHODS.contains(&c.name.as_str())).map(|c| (c.name.as_str(), c.args.as_slice()));
-    // `.placeholder("Find", color)`: only the first is text.
-    start.into_iter().chain(calls).map(|(name, args)| (name, if name == "placeholder" { args.get(..1).unwrap_or(args) } else { args }))
+    let calls = chain.calls.iter().filter(|c| words.is_method(&c.name)).map(|c| (c.name.as_str(), true, c.args.as_slice()));
+    let text = |name: &str, args: &'t [Arg]| if ONLY_TEXT.contains(&name) { args } else { args.get(..1).unwrap_or(args) };
+    let calls: Vec<_> = calls.collect();
+    start.into_iter().chain(calls).map(move |(name, method, args)| (name, method, text(name, args)))
 }
 
 /// Whether a chain that starts with a call to `name` starts with a method, not with a function of the app of that name.
@@ -160,7 +163,7 @@ mod tests {
 
     fn listing(text: &str) -> (Tree, Listing) {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let listing = list(&tree);
+        let listing = list(&tree, &Words::default());
         (tree, listing)
     }
 
@@ -256,6 +259,19 @@ mod tests {
         let (_, l) = listing(&view("row().placeholder(\"Find\", rgb(\"#888888\")).placeholder(s.hint, p.faint)"));
         assert_eq!(l.literals.iter().map(|l| l.value.as_str()).collect::<Vec<_>>(), ["Find"]);
         assert_eq!(l.not_read.len(), 1, "{l:?}");
+    }
+
+    #[test]
+    fn the_names_of_a_config_replace_runes() {
+        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()] };
+        let text = concat!(
+            "use rune::{El, headline, text};\nfn v(b: B) -> El {\n",
+            "headline(\"H\", \"id\").caption(\"C\").label(\"L\").child(text(\"T\")).child(Badge::new(\"id\").caption(\"B\")) }",
+        );
+        let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &words.names()).expect("it parses");
+        let l = list(&tree, &words);
+        let found: Vec<(&str, bool, &str)> = l.literals.iter().map(|l| (l.builder.as_str(), l.method, l.value.as_str())).collect();
+        assert_eq!(found, [("headline", false, "H"), ("caption", true, "C"), ("caption", true, "B")]);
     }
 
     #[test]

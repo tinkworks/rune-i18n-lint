@@ -10,6 +10,8 @@ Finds translation mistakes in [Rune](https://github.com/anomalyco/rune) views fr
 rune-i18n-lint app              # check every .rs file under app/
 rune-i18n-lint app --strings    # list the string literals given to text builders under app/
 rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
+rune-i18n-lint app --base main  # only what the change since main adds
+rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's
 ```
 
 A finding is one line: `src/ui.rs:14:16: untranslated-text: "Save" given to .label() is written in the code, not taken
@@ -82,11 +84,51 @@ Rune's by its name and import, and a function of the app named `text` isn't one.
 exit codes have the form of rune-a11y-lint's, without a WCAG criterion; rune-a11y-lint doesn't report a silencing
 comment that silences nothing.
 
+### Only what a change adds: `--base REV`
+
+It compares the working tree, new files included, with the last commit that `REV` and `HEAD` share, and reads only the
+`.rs` files under the root that differ, with the files that may declare their modules (`src/ui.rs`, `src/ui/mod.rs` and
+`src/lib.rs` for `src/ui/list.rs`), which can say that a file is only for tests. Of a catalog it reads all when the change
+touches a `.json` file in its directory, and otherwise nothing.
+
+A finding is new when the files the change touches have more that say the same than they had. So text that only moved, to
+another line, another file or a renamed one, isn't new. Of several that say the same, the ones on lines the change wrote
+are reported. In a catalog, a finding is new when it says something that wasn't wrong with that key in that language
+before; one that moved to another directory is new. `unused-key` isn't checked, because it needs all the code: a change
+that removes the last use of a key passes. The summary counts everything in the changed files and says how many findings there aren't new. The clone
+must reach the shared commit: a clone without it is exit code 2.
+
+A change that touches no `.rs` file and no catalog under the root adds nothing: exit code 0, and stderr says so. A root where git has no
+`.rs` file is exit code 2.
+
+What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
+change doesn't touch, is taken for Rune's. Files that git ignores are never part of a change.
+
+On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
+right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
+the median of 21 runs of a release build on a 4-vCPU Intel Xeon at 2.10 GHz (Linux VM), 2026-12-25, of
+`rune-i18n-lint app --base HEAD^` with that commit checked out.
+
+### Other names: `--config FILE`
+
+```toml
+# Functions of Rune's crate. The default is ["text"].
+builders = ["text", "headline"]
+# Methods. The default is ["label", "help", "placeholder", "description"].
+methods = ["label", "caption"]
+```
+
+A list replaces Rune's; one that is left out stays Rune's. Of a name that isn't Rune's, only the first argument is text. A
+name the file doesn't know, or a file that names no builder, is exit code 2. No file is looked for: only `--config` reads
+one. With `--base`, both sides are read with the file as it is now.
+
+### What it doesn't see
+
 These it doesn't see, and doesn't count:
 
 - files it doesn't read: in a hidden directory, in `node_modules`, in a `target` or `vendor` directory outside `src`,
   behind a link to a directory, or named by `include!`;
-- text given to another builder of Rune's (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
+- text given to another builder of Rune's that `--config` doesn't name (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
   of another crate (`Cell::text("OK")`);
 - a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`.
 
@@ -124,9 +166,9 @@ cargo build --release
 
 | Code | Means |
 | --- | --- |
-| 0 | Every file it looks at (see above) was read and no rule found anything (`--strings`: the literals were listed, `--not-read`: what isn't read) |
+| 0 | Every file it looks at (see above) was read and no rule found anything (`--base`: only what the change touches, and nothing new, `--strings`: the literals were listed, `--not-read`: what isn't read) |
 | 1 | At least one finding |
-| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, or a list that couldn't be written |
+| 2 | No answer: no root given, no `.rs` file, no text builder outside tests, a file or a catalog that can't be read or parsed, which it names, a `--config` file that is wrong, a `--base` that git can't compare with, or a list that couldn't be written |
 
 ## License
 

@@ -1,0 +1,3 @@
+# The text builders of `renamed_fails` and `renamed_passes`.
+builders = ["headline"]
+methods = ["caption", "hint"]
