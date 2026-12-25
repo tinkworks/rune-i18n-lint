@@ -7,6 +7,7 @@ mod config;
 mod json;
 mod roles;
 mod rules;
+mod shapes;
 mod strings;
 
 use std::io::{self, Write};
@@ -27,9 +28,9 @@ const FOUND: u8 = 1;
 /// No answer: nothing was checked.
 const NO_ANSWER: u8 = 2;
 
-/// Finds text written in the code of a Rune app, given to `text`, `.label()`, `.help()`, `.placeholder()` and
-/// `.description()`, or to the builders a `--config` file names, and mistakes in its `rune-i18n` catalogs, without
-/// building it.
+/// Finds text written, joined or formatted in the code of a Rune app instead of with its catalogs, where it is given to
+/// `text`, `.label()`, `.help()`, `.placeholder()` and `.description()`, or to the builders a `--config` file names, and
+/// mistakes in its `rune-i18n` catalogs, without building it.
 #[derive(Parser)]
 #[command(name = "rune-i18n-lint", version)]
 struct Cli {
@@ -270,11 +271,7 @@ fn not_read(tree: &Tree, listing: &Listing) -> String {
         }
     }
     for n in &listing.not_read {
-        let written: String = tree.text(&n.place).split_whitespace().collect::<Vec<_>>().join(" ");
-        let written = match written.char_indices().nth(60) {
-            Some((at, _)) => format!("{}...", &written[..at]),
-            None => written,
-        };
+        let written = strings::on_one_line(tree.text(&n.place));
         lines.push(((n.place.file, n.place.bytes.start), format!("{}: {}: {written}: {}\n", tree.show(&n.place), n.builder, n.why.says())));
     }
     lines.sort_by_key(|(at, _)| *at);
