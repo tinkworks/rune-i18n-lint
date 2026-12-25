@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
+use syn::Expr;
 
 use crate::roles::{self, Role};
+use crate::shapes::{self, Shape};
 
 /// The builder whose argument is text a person reads.
 const BUILDER: &str = "text";
@@ -51,6 +53,17 @@ impl Why {
     }
 }
 
+/// Text put together or formatted by hand in an argument of a text builder.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ByHand {
+    pub(crate) file: usize,
+    pub(crate) line: usize,
+    /// In characters, from 1.
+    pub(crate) column: usize,
+    pub(crate) builder: String,
+    pub(crate) shape: Shape,
+}
+
 /// What [`list`] found.
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
@@ -58,6 +71,8 @@ pub(crate) struct Listing {
     pub(crate) literals: Vec<Literal>,
     /// By file and then as they are written.
     pub(crate) not_read: Vec<NotRead>,
+    /// By file and then as they are written.
+    pub(crate) by_hand: Vec<ByHand>,
     /// Calls of a text builder outside test code.
     pub(crate) calls: usize,
     /// String literals given to a text builder in code only compiled for tests, which aren't listed.
@@ -70,6 +85,7 @@ pub(crate) struct Listing {
 pub(crate) fn list(tree: &Tree) -> Listing {
     let mut literals = BTreeMap::new();
     let mut not_read = BTreeMap::new();
+    let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
     for chain in &tree.chains {
@@ -80,7 +96,14 @@ pub(crate) fn list(tree: &Tree) -> Listing {
             }
             listing.calls += 1;
             for arg in args {
-                let found = if let ArgKind::Text(_) = arg.kind { None } else { roles::of(tree.text(&arg.place)) };
+                let source = tree.text(&arg.place);
+                let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
+                let found = parsed.as_ref().map(roles::of);
+                for shape in parsed.iter().flat_map(shapes::of) {
+                    let (line, column) = position(&arg.place, source, shape.at);
+                    let found = ByHand { file: arg.place.file, line, column, builder: builder.to_string(), shape };
+                    by_hand.entry((arg.place.file, arg.place.bytes.start + found.shape.at, found.shape.rule)).or_insert(found);
+                }
                 for (at, _) in found.iter().flatten().filter(|(_, r)| *r == Role::Decides) {
                     deciding.insert((arg.place.file, arg.place.bytes.start + at));
                 }
@@ -114,9 +137,19 @@ pub(crate) fn list(tree: &Tree) -> Listing {
         }
     }
     listing.literals = literals.into_values().collect();
+    listing.by_hand = by_hand.into_values().collect();
     listing.deciding = deciding.len();
     listing.not_read = not_read.into_values().collect();
     listing
+}
+
+/// The line and column of the byte `at` of `source`, which begins at `place`.
+fn position(place: &Place, source: &str, at: usize) -> (usize, usize) {
+    let before = source.get(..at).unwrap_or(source);
+    match before.rsplit_once('\n') {
+        Some((lines, last)) => (place.line + lines.matches('\n').count() + 1, last.chars().count() + 1),
+        None => (place.line, place.column + before.chars().count()),
+    }
 }
 
 /// The calls of `chain` that are text builders, each with the arguments that may be text.
@@ -195,6 +228,13 @@ mod tests {
         let partly: Vec<&str> = l.not_read.iter().map(|n| n.builder.as_str()).collect();
         assert_eq!(partly, ["label", "text"], "{l:?}");
         assert!(l.not_read.iter().all(|n| n.why == Why::Partly));
+    }
+
+    #[test]
+    fn what_is_done_by_hand_has_its_place() {
+        let (_, l) = listing(&view("row().label(format!(\"é{:.1}\", s.n))\n.help(s.é(\n  s.names.join(\", \")))"));
+        let found: Vec<(usize, usize, &str)> = l.by_hand.iter().map(|b| (b.line, b.column, b.builder.as_str())).collect();
+        assert_eq!(found, [(3, 21, "label"), (5, 11, "help")], "{l:?}");
     }
 
     #[test]

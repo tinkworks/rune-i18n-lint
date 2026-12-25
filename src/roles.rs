@@ -27,25 +27,23 @@ impl Role {
 }
 
 /// Calls that give back what they are called on.
-const KEEP_RECEIVER: &[&str] = &["clone", "into", "into_owned", "to_owned", "to_string"];
+pub(crate) const KEEP_RECEIVER: &[&str] = &["clone", "into", "into_owned", "to_owned", "to_string"];
 /// Calls whose result may be their argument: `name.unwrap_or("stage")`. What they are called on is read too.
 const KEEP_ARGUMENT: &[&str] = &["unwrap_or"];
 /// Functions that give back their only argument.
-const KEEP: &[&[&str]] = &[&["String", "from"], &["Cow", "from"], &["Cow", "Borrowed"]];
+pub(crate) const KEEP: &[&[&str]] = &[&["String", "from"], &["Cow", "from"], &["Cow", "Borrowed"]];
 /// Rune-i18n's way to name a message: its second argument is the key (`Key::named(KEYS, "save")`).
-const NAMED: &[&[&str]] = &[&["Key", "named"], &["PluralKey", "named"]];
+pub(crate) const NAMED: &[&[&str]] = &[&["Key", "named"], &["PluralKey", "named"]];
 /// Macros whose first argument is a template and whose others are put into it.
-const FORMAT: &[&str] = &["format", "format_args"];
+pub(crate) const FORMAT: &[&str] = &["format", "format_args"];
 /// Macros that join their arguments.
-const CONCAT: &[&str] = &["concat"];
+pub(crate) const CONCAT: &[&str] = &["concat"];
 
-/// The role of every string literal in `source`, an argument as written, by its first byte in `source`. `None` when it
-/// doesn't parse as an expression.
-pub(crate) fn of(source: &str) -> Option<Vec<(usize, Role)>> {
-    let e: Expr = syn::parse_str(source).ok()?;
+/// The role of every string literal in `argument`, by its first byte in the source it was parsed from.
+pub(crate) fn of(argument: &Expr) -> Vec<(usize, Role)> {
     let mut roles = Roles(Vec::new());
-    roles.value(&e);
-    Some(roles.0)
+    roles.value(argument);
+    roles.0
 }
 
 struct Roles(Vec<(usize, Role)>);
@@ -189,14 +187,14 @@ impl Roles {
 }
 
 /// The names of the path a call calls: `["Key", "named"]`, or none when it calls something else.
-fn path(c: &syn::ExprCall) -> Vec<String> {
+pub(crate) fn path(c: &syn::ExprCall) -> Vec<String> {
     match &*c.func {
         Expr::Path(p) => p.path.segments.iter().map(|s| s.ident.to_string()).collect(),
         _ => Vec::new(),
     }
 }
 
-fn ends_with(path: &[String], with: &[&str]) -> bool {
+pub(crate) fn ends_with(path: &[String], with: &[&str]) -> bool {
     path.len() >= with.len() && path[path.len() - with.len()..].iter().zip(with).all(|(a, b)| a == b)
 }
 
@@ -232,7 +230,7 @@ mod tests {
 
     /// Each literal of `source`, which has no `\"` in one, with its role.
     fn roles(source: &str) -> Vec<(String, Role)> {
-        let found = of(source).expect("it parses");
+        let found = of(&syn::parse_str(source).expect("it parses"));
         found.into_iter().map(|(at, role)| (source[at + 1..].split('"').next().unwrap_or_default().to_string(), role)).collect()
     }
 

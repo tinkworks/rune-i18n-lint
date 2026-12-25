@@ -153,7 +153,9 @@ fn text_written_in_the_code_is_a_finding_with_its_rule_and_place() {
         format!("{at}:16:21: untranslated-text: `i18n-ok(untranslated-text)` needs a reason: `// i18n-ok(untranslated-text): why`"),
         format!("{at}:17:9: i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it"),
         format!("{at}:19:21: untranslated-text: \"Saved\" given to text() {written}"),
-        format!("{at}:19:31: i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text"),
+        format!(
+            "{at}:19:31: i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text, glued-sentence, hand-plural, hand-format"
+        ),
     ];
     assert_eq!(stdout(&out), expected.map(|l| l + "\n").concat());
     assert!(stderr(&out).contains("14 findings, 0 silenced, among 13 string literals"), "{}", stderr(&out));
@@ -178,5 +180,49 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
         stdout(&listed).contains("tests/fixtures/untranslated_text_passes/src/lib.rs:19:25: text: \"inbox.empty\": given to `tr!`\n"),
         "{}",
         stdout(&listed)
+    );
+}
+
+/// `line:column: rule` for each finding in a fixture, and the exit code.
+fn found(fixture: &str) -> (Vec<String>, Option<i32>) {
+    let root = format!("tests/fixtures/{fixture}");
+    let out = run(&[&root]);
+    let at = format!("{root}/src/lib.rs:");
+    let lines =
+        stdout(&out).lines().map(|l| l.strip_prefix(&at).expect("the file").splitn(4, ':').take(3).collect::<Vec<_>>().join(":")).collect();
+    (lines, out.status.code())
+}
+
+/// Each rule about text made by hand finds each case of its fixture, and nothing in the one that passes. There, the one
+/// site that would be found is silenced.
+#[test]
+fn each_hand_rule_has_a_fixture_that_fails_and_one_that_passes() {
+    for (rule, fixture, at) in [
+        ("glued-sentence", "glued_sentence", &["11:21", "12:21", "14:15", "16:16", "17:16"][..]),
+        ("hand-plural", "hand_plural", &["11:21", "12:31", "14:15", "19:40", "21:16", "22:16"]),
+        ("hand-format", "hand_format", &["10:29", "11:29", "12:60", "14:20", "15:24", "17:24", "18:24"]),
+    ] {
+        let (lines, code) = found(&format!("{fixture}_fails"));
+        assert_eq!(code, Some(1));
+        let (silencers, findings): (Vec<_>, Vec<_>) = lines.into_iter().partition(|l| l.ends_with(": i18n-ok"));
+        assert_eq!(findings, at.iter().map(|at| format!("{at}: {rule}")).collect::<Vec<_>>(), "{rule}");
+        assert_eq!(silencers.len(), 1, "the comment for another rule silences nothing: {silencers:?}");
+
+        let passes = run(&[&format!("tests/fixtures/{fixture}_passes")]);
+        assert_eq!((passes.status.code(), stdout(&passes).as_str()), (Some(0), ""), "{rule}");
+        assert!(stderr(&passes).starts_with("0 findings, 1 silenced, "), "{}", stderr(&passes));
+    }
+}
+
+#[test]
+fn a_hand_rule_says_what_to_use_instead() {
+    let out = run(&["tests/fixtures/hand_format_fails"]);
+    assert!(
+        stdout(&out).starts_with(
+            "tests/fixtures/hand_format_fails/src/lib.rs:10:29: hand-format: a number formatted by hand with `{:.2}`, given to text(): \
+             use `I18n::decimal`, or `I18n::time` for a time\n"
+        ),
+        "{}",
+        stdout(&out)
     );
 }

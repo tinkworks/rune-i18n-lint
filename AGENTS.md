@@ -45,6 +45,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/roles.rs`: what each literal in an argument is (the text, a key, given to other code), from the argument parsed
   again with `syn`. A key is the name given to `rune-i18n`'s `Key::named` or `PluralKey::named`, never guessed from its
   look.
+- `src/shapes.rs`: what is done by hand in an argument (`glued-sentence`, `hand-plural`, `hand-format`), from the argument
+  parsed with `syn`. `rune-i18n`'s methods are known by name and number of arguments.
 - `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, found by `src/comments.rs`.
 - `tests/cli.rs`: runs the built binary on `tests/fixtures/`. A rule has a fixture that fails (`<rule>_fails`, with `_` for
   `-`) and one that passes (`<rule>_passes`).
@@ -58,7 +60,8 @@ In this order:
    parsed, is exit code 2. Built, on rune-a11y-lint's reader.
 2. `untranslated-text`: a literal with a letter in it, given to a builder a person reads or hears. Not a key, an
    identifier or a test. A site that is right on purpose carries `// i18n-ok(<rule>): <why>`. Built.
-3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes.
+3. `glued-sentence`, `hand-plural`, `hand-format`: each with a fixture that fails and one that passes. Built, in the
+   arguments of text builders.
 4. The catalogs: placeholders that differ between languages, missing keys, unused keys. Rune's codegen already rejects
    invalid ICU messages and falls back to the source language for a missing key: don't check the first again.
 5. Method names as configuration, with Rune's as the default, and `--base REV`: only what a change adds.

@@ -3,6 +3,7 @@
 mod comments;
 mod roles;
 mod rules;
+mod shapes;
 mod strings;
 
 use std::io::{self, Write};
@@ -21,8 +22,8 @@ const FOUND: u8 = 1;
 /// No answer: nothing was checked.
 const NO_ANSWER: u8 = 2;
 
-/// Finds text written in the code of a Rune app, given to `text`, `.label()`, `.help()`, `.placeholder()` and
-/// `.description()`, without building it.
+/// Finds text written, joined or formatted in the code of a Rune app instead of with its catalogs, where it is given to
+/// `text`, `.label()`, `.help()`, `.placeholder()` and `.description()`, without building it.
 #[derive(Parser)]
 #[command(name = "rune-i18n-lint", version)]
 struct Cli {

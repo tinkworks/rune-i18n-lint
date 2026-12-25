@@ -2,7 +2,7 @@
 
 Finds translation mistakes in [Rune](https://github.com/anomalyco/rune) views from their source, without building the app.
 
-**Status:** the first rule, `untranslated-text`. The plan is in [AGENTS.md](AGENTS.md).
+**Status:** four rules on the views' source; none reads the catalogs yet. The plan is in [AGENTS.md](AGENTS.md).
 
 ## Use
 
@@ -18,6 +18,9 @@ from a catalog`. A summary goes to stderr: the findings, what wasn't checked and
 | Rule | Finds |
 | --- | --- |
 | `untranslated-text` | a string literal with a letter in it, of any script, given to a text builder: `text`, `.label()`, `.help()`, `.placeholder()`, `.description()` |
+| `glued-sentence` | translated text joined with other pieces by `format!`, `format_args!`, `concat!` or `+`: `format!("{} {}", I18N.text(OPENED_BY), name)` |
+| `hand-plural` | text chosen by comparing with 1: `if n == 1 { … } else { … }`, `match n { 1 => …, _ => … }` |
+| `hand-format` | a number, date or list formatted without `rune-i18n`: `{:.2}` or `{:02}` in a template, `.format("%d/%m/%Y")`, `.join(", ")` |
 
 What `untranslated-text` passes over, each counted in the summary:
 
@@ -39,9 +42,27 @@ block, the template of `format!` or `format_args!` and what is put into it, the 
 `.to_string()`, `.to_owned()`, `.into()`, `.into_owned()`, `.clone()`, `.unwrap_or()`, `String::from`, `Cow::from` and
 `Cow::Borrowed` give back.
 
-A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the literal's line or in the comment lines right
+The other three look at the whole argument of a text builder, except at what only decides which text it is (a condition, a
+pattern) and inside a macro other than `format!`, `format_args!` and `concat!`. They know names and shapes, not types:
+
+- `glued-sentence`: translated text is what a method named as one of `I18n`'s, with as many arguments, gives (`.text(key)`,
+  `.format(key, args)`, `.plural(key, n)`), or any call given `Key::named` or `PluralKey::named`. Another piece is a
+  value or a literal with a letter. A sign beside a message (`"{} →"`) is no piece, and `·`, `•`, `|` and a new line keep
+  texts apart: `"{} · {}"` passes. A joined text without a translated piece is left to `untranslated-text`.
+- `hand-plural`: `== 1`, `!= 1`, `> 1`, `<= 1`, `< 2` and `>= 2`, where a branch has a string literal, a key or a message in
+  it. A `match` counts with an arm for 1, one for all others, and none for 2 or more. A number that isn't a count
+  (`s.tab == 1`) is found too: silence it.
+- `hand-format`: decimals (`.2`) or zeros in front (`02`) in a template, but not hexadecimal; `.strftime(…)`, and `.format(…)`
+  with one argument that has a `%` or isn't a literal; `.join(…)` with a `,`, a `;` or a word after a space. A plain
+  `{}` isn't found: whether it is given a number can't be seen.
+
+None of them follows a variable or a helper: `let s = if n == 1 { "" } else { "s" };` before the builder isn't found, and
+neither is `t(format!("{:.2}", x))` when `t` is a function of the app that passes it to `text`.
+
+A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the finding's line or in the comment lines right
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
-rule that exists, is a finding of its own, named `i18n-ok`.
+rule that exists, is a finding of its own, named `i18n-ok`. A comment silences only the rule it
+names: a line with findings of two rules needs two comments, one above the other.
 
 `--strings` lists one literal a line, in the order of the files' paths and then as written:
 `src/ui.rs:14:16: label: "Save"`. A literal that is an argument of a macro says so:
@@ -80,6 +101,12 @@ wrong: the label of a demo search result that is a change's title (`surfaces/sea
 interface text. That is 2 %. A run takes 0.27 to 0.34 s over five runs: a release build on a 4-vCPU Intel Xeon at
 2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's checkout.
 
+The three rules after it find 2 more in mek's `app` (mek at `80cf35d`, 38 files, 15,865 lines): the zeros in front of
+seconds and cents in one template (`surfaces/queue.rs:59`) and a list joined with `", "` (`ui.rs:711`), both right. They
+miss mek's plurals by hand, each in a variable or a closure (`ui.rs:1208`, `surfaces/inbox.rs:561`,
+`surfaces/people.rs:110` and `:116`). A run with all four rules takes 0.17 to 0.23 s over five runs: a release build on a
+4-vCPU Intel Xeon at 2.10 GHz (Linux VM), 2026-12-25, the same command.
+
 ## What it will answer
 
 Rune has a translation library, `rune-i18n`: message catalogs, plurals, numbers, dates and lists for each language, and
@@ -88,9 +115,9 @@ will read the catalogs, so the same mistakes show before anything is built:
 
 - text a person reads, written in the code instead of a catalog: `text`, `.label()`, `.help()`, `.placeholder()`,
   `.description()` (built: `untranslated-text`);
-- a sentence glued together from pieces, which another language orders differently;
-- a plural chosen by hand (`if n == 1`);
-- a number, date or list formatted by hand;
+- a sentence glued together from pieces, which another language orders differently (built: `glued-sentence`);
+- a plural chosen by hand, `if n == 1` (built: `hand-plural`);
+- a number, date or list formatted by hand (built: `hand-format`);
 - a `{{name}}` in a translation that the source message doesn't have, or the other way round;
 - a key no code uses, and a key a language lacks.
 
