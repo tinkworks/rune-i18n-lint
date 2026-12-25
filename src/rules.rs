@@ -1,12 +1,13 @@
-//! The rules, on the literals [`crate::strings::list`] found, and the comments that silence them.
+//! The rules, on what [`crate::strings::list`] found, and the comments that silence them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use rune_a11y_lint::Tree;
+use rune_a11y_lint::{Place, Tree};
 
 use crate::comments::{self, Silencer};
 use crate::roles::Role;
+use crate::shapes::{GLUED_SENTENCE, HAND_FORMAT, HAND_PLURAL};
 use crate::strings::{Listing, Literal};
 
 pub(crate) const UNTRANSLATED_TEXT: &str = "untranslated-text";
@@ -15,7 +16,7 @@ pub(crate) const PLACEHOLDER_MISMATCH: &str = "placeholder-mismatch";
 pub(crate) const MISSING_KEY: &str = "missing-key";
 pub(crate) const UNUSED_KEY: &str = "unused-key";
 /// Every rule that `// i18n-ok(<rule>): <why>` can silence.
-pub(crate) const RULES: &[&str] = &[UNTRANSLATED_TEXT];
+pub(crate) const RULES: &[&str] = &[UNTRANSLATED_TEXT, GLUED_SENTENCE, HAND_PLURAL, HAND_FORMAT];
 /// Every rule it can't.
 pub(crate) const CATALOG_RULES: &[&str] = &[PLACEHOLDER_MISMATCH, MISSING_KEY, UNUSED_KEY];
 /// What a finding about a silencing comment itself is named.
@@ -37,7 +38,7 @@ pub(crate) struct Finding {
 pub(crate) struct Checked {
     /// By file, line and column.
     pub(crate) findings: Vec<Finding>,
-    /// Text a comment with a reason silenced.
+    /// Findings a comment with a reason silenced.
     pub(crate) silenced: usize,
     /// Text with no letter in it: `"{} · {}"`.
     pub(crate) no_letter: usize,
@@ -45,39 +46,49 @@ pub(crate) struct Checked {
     pub(crate) identifiers: usize,
 }
 
-/// Every finding among the literals of `listing`, and every silencing comment in `tree` that is wrong.
+/// Every finding in `listing`, and every silencing comment in `tree` that is wrong.
 pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
     let silencers: Vec<Vec<Silencer>> = tree.files.iter().map(|f| comments::silencers(&f.text)).collect();
-    let pardons: Vec<Vec<Option<usize>>> =
-        tree.files.iter().zip(&silencers).map(|(f, found)| pardons(&f.text, found, UNTRANSLATED_TEXT)).collect();
     let path = |file: usize| tree.files.get(file).map_or_default(|f| f.path.clone());
-    let mut used = HashSet::new();
     let mut checked = Checked::default();
+    // Each with the index of its file in `tree`.
+    let mut found = Vec::new();
     for l in &listing.literals {
         let Role::Text { template } = l.role else { continue };
         let words = outside_placeholders(&l.value, template);
         if !words.chars().any(char::is_alphabetic) {
             checked.no_letter += 1;
-            continue;
-        }
-        if identifier(&words) {
+        } else if identifier(&words) {
             checked.identifiers += 1;
-            continue;
+        } else {
+            let message = format!("{} is written in the code, not taken from a catalog", shown(l));
+            let Place { file, line, column, .. } = l.place;
+            found.push((file, Finding { rule: UNTRANSLATED_TEXT, file: path(file), line, column, message }));
         }
-        let file = l.place.file;
-        let pardon = pardons.get(file).and_then(|lines| *lines.get(l.place.line.checked_sub(1)?)?);
-        let message = match pardon.and_then(|at| Some((at, silencers.get(file)?.get(at)?.reason))) {
-            Some((at, reason)) => {
-                used.insert((file, at));
-                if reason {
-                    checked.silenced += 1;
-                    continue;
-                }
-                format!("`i18n-ok({UNTRANSLATED_TEXT})` needs a reason: `// i18n-ok({UNTRANSLATED_TEXT}): why`")
+    }
+    found.extend(listing.by_hand.iter().map(|b| {
+        let message = format!("{} in `{}`, given to {}: {}", b.shape.what, b.written, called(&b.builder, b.method), b.shape.instead);
+        (b.file, Finding { rule: b.shape.rule, file: path(b.file), line: b.line, column: b.column, message })
+    }));
+    let mut used = HashSet::new();
+    // For a file and a rule, the comment that silences each line. A file without a silencing comment has none.
+    let mut silenced = HashMap::new();
+    for (file, mut f) in found {
+        let comments = silencers.get(file).filter(|found| !found.is_empty());
+        let pardon = comments.zip(tree.files.get(file)).and_then(|(found, source)| {
+            let lines = silenced.entry((file, f.rule)).or_insert_with(|| pardons(&source.text, found, f.rule));
+            let at = (*lines.get(f.line.checked_sub(1)?)?)?;
+            Some((at, found.get(at)?.reason))
+        });
+        if let Some((at, reason)) = pardon {
+            used.insert((file, at));
+            if reason {
+                checked.silenced += 1;
+                continue;
             }
-            None => format!("{} is written in the code, not taken from a catalog", shown(l)),
-        };
-        checked.findings.push(Finding { rule: UNTRANSLATED_TEXT, file: path(file), line: l.place.line, column: l.place.column, message });
+            f.message = format!("`i18n-ok({0})` needs a reason: `// i18n-ok({0}): why`", f.rule);
+        }
+        checked.findings.push(f);
     }
     for (file, found) in silencers.iter().enumerate() {
         for (_, s) in found.iter().enumerate().filter(|(at, _)| !used.contains(&(file, *at))) {
@@ -106,11 +117,16 @@ fn shown(l: &Literal) -> String {
         Some((at, _)) => format!("{:?}...", &l.value[..at]),
         None => format!("{:?}", l.value),
     };
-    let builder = if l.method { format!(".{}()", l.builder) } else { format!("{}()", l.builder) };
+    let builder = called(&l.builder, l.method);
     match &l.in_macro {
         Some(m) => format!("{value} in {m}!, given to {builder},"),
         None => format!("{value} given to {builder}"),
     }
+}
+
+/// `text()`, `.label()`.
+fn called(builder: &str, method: bool) -> String {
+    if method { format!(".{builder}()") } else { format!("{builder}()") }
 }
 
 /// For each line of `text`, the silencing comment for `rule` on it or in the comments right above it, the nearest first:
@@ -274,10 +290,23 @@ mod tests {
                 "3:1 i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it",
                 "5:24 i18n-ok: `i18n-ok(untranslated-text)` silences nothing here: remove it",
                 "6:17 untranslated-text: \"Saved\" given to text() is written in the code, not taken from a catalog",
-                "6:27 i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text",
+                "6:27 i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text, glued-sentence, hand-plural, hand-format",
                 "7:5 i18n-ok: no comment silences `unused-key`: its findings are in a catalog",
             ]
         );
+    }
+
+    #[test]
+    fn each_rule_is_silenced_only_by_its_own_name() {
+        let hand = "text(if s.n == 1 { s.one.join(\", \") } else { format!(\"{} {}\", I18N.text(A), s.n) })";
+        let rules = |comments: &str| checked(&view(&format!("{comments}{hand}"))).1.findings.iter().map(|f| f.rule).collect::<Vec<_>>();
+        assert_eq!(rules(""), [HAND_PLURAL, HAND_FORMAT, GLUED_SENTENCE]);
+        assert_eq!(rules("// i18n-ok(hand-plural): a page\n"), [HAND_FORMAT, GLUED_SENTENCE]);
+        assert_eq!(rules("// i18n-ok(hand-format): names of files\n"), [HAND_PLURAL, GLUED_SENTENCE]);
+        assert_eq!(rules("// i18n-ok(glued-sentence): a code\n"), [HAND_PLURAL, HAND_FORMAT]);
+        assert_eq!(rules("// i18n-ok(untranslated-text): none\n"), [SILENCER, HAND_PLURAL, HAND_FORMAT, GLUED_SENTENCE]);
+        assert_eq!(rules("// i18n-ok(hand-plural): a\n// i18n-ok(hand-format): b\n// i18n-ok(glued-sentence): c\n"), Vec::<&str>::new());
+        assert_eq!(rules("// i18n-ok(hand-plural)\n").len(), 3);
     }
 
     #[test]
