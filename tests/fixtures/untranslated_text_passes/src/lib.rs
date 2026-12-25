@@ -29,6 +29,7 @@ pub fn view(s: &State) -> El {
         .child(row().label("user_id").placeholder("https://example.com", s.faint).description("{}"))
         .child(text(if s.sort == "newest" { "▾" } else { "▸" }))
         .child(text(format!("{} · {:>3}", s.unread, s.total)))
+        .child(row().placeholder("#AABBCC, #112233", s.faint))
         // Silenced, with a reason.
         .child(text("mek")) // i18n-ok(untranslated-text): the product's name, the same in every language
         // Given to code that isn't followed: counted, not a finding.
