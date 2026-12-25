@@ -171,6 +171,7 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
             "0 findings, 1 silenced, among 10 string literals from 9 text builder calls in 1 files\n",
             "not checked: 2 catalog keys, 1 literals that decide which text, 2 like an identifier, 4 without a letter, 1 in test code\n",
             "not read: 1 literals given to code that isn't followed, 5 arguments (5 of them in part), 0 macros\n",
+            "no catalog (`locales.json`) there: no key and no translation was checked\n",
         )
     );
     let listed = run(&["tests/fixtures/untranslated_text_passes", "--not-read"]);
@@ -338,7 +339,7 @@ fn a_change_without_rust_adds_nothing_and_says_so() {
     repo.commit();
     let (code, out, err) = repo.since("HEAD^");
     assert_eq!((code, out), (Some(0), String::new()), "{err}");
-    assert!(err.contains("app: no .rs file there changed since "), "{err}");
+    assert!(err.contains("app: no .rs file and no catalog there changed since "), "{err}");
 }
 
 #[test]
@@ -370,4 +371,99 @@ fn base_on_one_file() {
     repo.write(&[("app/src/ui.rs", &view(".child(text(\"New\"))")), ("app/src/b.rs", &view(".child(text(\"Not asked for\"))"))]);
     let (code, out, err) = repo.lint(&["app/src/ui.rs", "--base", "HEAD"]);
     assert_eq!((code, out), (Some(1), finding("ui.rs:4:13", "New")), "{err}");
+}
+
+/// Two languages and one finding of each kind. A message that isn't valid ICU is Rune's codegen's to reject.
+#[test]
+fn a_catalog_has_one_finding_of_each_kind() {
+    let out = run(&["tests/fixtures/catalogs_fails"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let at = "tests/fixtures/catalogs_fails/i18n/app";
+    let expected = [
+        format!(
+            "{at}/de.json:3:3: placeholder-mismatch: \"inbox.from\" in de has {{{{sender}}}}, which en doesn't, and lacks {{{{name}}}}, which en has"
+        ),
+        format!("{at}/en.json:4:3: missing-key: \"inbox.empty\" has no message in de"),
+        format!("{at}/en.json:6:3: unused-key: no string in the code names \"inbox.old\""),
+    ];
+    assert_eq!(stdout(&out), expected.map(|l| l + "\n").concat());
+    assert!(
+        stderr(&out).contains("1 catalogs: 5 keys in 2 languages; placeholders not compared in 1 messages with ICU arguments"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Layers, a plural whose forms differ, a variant of a language and a key put together in the code.
+#[test]
+fn a_catalog_without_a_mistake_passes() {
+    let out = run(&["tests/fixtures/catalogs_passes"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("1 catalogs: 6 keys in 4 languages"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_catalog_that_cannot_be_read_is_no_answer() {
+    let dir = empty_dir("broken-catalog");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).expect("write");
+    std::fs::create_dir_all(dir.join("app")).expect("make a directory");
+    write("a.rs", "use rune::{El, text};\nfn v() -> El { text(\"→\") }\n");
+    let root = dir.to_str().expect("a UTF-8 path");
+    let no_answer = |why: &str| {
+        let out = run(&[root]);
+        assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(2), ""), "{}", stderr(&out));
+        assert!(stderr(&out).contains(why) && stderr(&out).contains("nothing was checked"), "{}", stderr(&out));
+    };
+    write("locales.json", r#"{ "layers": ["app"], "locales": [{ "id": "en" }] }"#);
+    no_answer("locales.json: the source language `en` has no message in any layer");
+    write("app/en.json", "{ \"a\": \"A\",\n}");
+    no_answer("en.json:2:1: expected");
+    write("app/en.json", "[]");
+    no_answer("en.json: isn't a JSON object");
+    write("locales.json", r#"{ "locales": [{ "id": "../en" }] }"#);
+    no_answer("locales.json: a locale needs an `id`");
+
+    // Another tool's file of that name is named, and doesn't stop the check.
+    write("locales.json", r#"{ "locales": ["en", "de"] }"#);
+    let out = run(&[root]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("locales.json: not read") && stderr(&out).contains("no catalog"), "{}", stderr(&out));
+}
+
+/// A catalog with two mistakes before the change, and another catalog the change leaves alone.
+#[test]
+fn base_reports_what_is_new_in_a_catalog() {
+    let manifest = r#"{ "layers": ["ui"], "locales": [{ "id": "en" }, { "id": "de" }] }"#;
+    let view = view("        .child(text(I18N.text(Key::named(KEYS, \"a\"))))");
+    let repo = Repo::new(
+        "base-catalog",
+        &[
+            ("app/src/ui.rs", &view),
+            ("app/i18n/locales.json", manifest),
+            ("app/i18n/ui/en.json", "{\n\"a\": \"A {{n}}\",\n\"b\": \"B\"\n}"),
+            ("app/i18n/ui/de.json", "{\n\"a\": \"A\"\n}"),
+            ("app/other/locales.json", manifest),
+            ("app/other/ui/en.json", "not JSON"),
+        ],
+    );
+    repo.write(&[("app/i18n/ui/en.json", "{\n\"new\": \"New\",\n\"a\": \"A {{n}}\",\n\"b\": \"B\"\n}")]);
+    repo.commit();
+    let (code, out, err) = repo.since("HEAD^");
+    assert_eq!((code, out.as_str()), (Some(1), "app/i18n/ui/en.json:2:1: missing-key: \"new\" has no message in de\n"), "{err}");
+    assert!(err.contains("2 more findings there aren't new") && err.contains("1 catalogs: 3 keys in 2 languages"), "{err}");
+    assert!(err.contains("not checked with --base: unused-key"), "{err}");
+
+    // A change of the code alone reads no catalog.
+    repo.write(&[("app/src/ui.rs", &view.replace("row()", "row().gap(1.0)"))]);
+    let (code, _, err) = repo.since("HEAD");
+    assert!(code == Some(0) && err.contains("no catalog changed"), "{err}");
+
+    // A new catalog has nothing that was there before, and a language that is gone is as wrong as one never there.
+    repo.commit();
+    std::fs::remove_file(repo.0.join("app/i18n/ui/de.json")).expect("remove");
+    repo.write(&[("app/more/locales.json", manifest), ("app/more/ui/en.json", "{\"m\": \"M\"}")]);
+    let (code, out, err) = repo.since("HEAD");
+    let missing = |at: &str, key: &str| format!("app/{at}: missing-key: \"{key}\" has no message in de\n");
+    assert_eq!((code, out), (Some(1), missing("i18n/ui/en.json:3:1", "a") + &missing("more/ui/en.json:1:2", "m")), "{err}");
 }

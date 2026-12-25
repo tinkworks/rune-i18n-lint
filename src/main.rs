@@ -1,14 +1,16 @@
 //! Finds translation mistakes in Rune views from their source, without building the app.
 
+mod catalogs;
 mod change;
 mod comments;
 mod config;
+mod json;
 mod roles;
 mod rules;
 mod strings;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -17,7 +19,7 @@ use rune_a11y_lint::{Tree, read};
 use crate::change::{Change, Site};
 use crate::config::Words;
 use crate::roles::Role;
-use crate::rules::{Checked, Finding};
+use crate::rules::Finding;
 use crate::strings::Listing;
 
 /// At least one finding.
@@ -26,7 +28,8 @@ const FOUND: u8 = 1;
 const NO_ANSWER: u8 = 2;
 
 /// Finds text written in the code of a Rune app, given to `text`, `.label()`, `.help()`, `.placeholder()` and
-/// `.description()`, or to the builders a `--config` file names, without building it.
+/// `.description()`, or to the builders a `--config` file names, and mistakes in its `rune-i18n` catalogs, without
+/// building it.
 #[derive(Parser)]
 #[command(name = "rune-i18n-lint", version)]
 struct Cli {
@@ -69,9 +72,9 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     if listing.calls == 0 {
         return Err(format!("{}: no text builder outside tests in {} files", cli.root.display(), tree.files.len()));
     }
-    let checked = (!cli.strings && !cli.not_read).then(|| rules::check(&tree, &listing));
+    let checked = if cli.strings || cli.not_read { None } else { Some(check(&cli.root, &tree, &listing)?) };
     let out = match &checked {
-        Some(checked) => findings(&tree, checked),
+        Some(checked) => findings(checked),
         None if cli.not_read => not_read(&tree, &listing),
         None => literals(&tree, &listing),
     };
@@ -80,7 +83,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     }
     unread(&tree);
     if let Some(checked) = &checked {
-        summary(&tree, &listing, checked);
+        summary(&tree, &listing, checked, false);
         return Ok(if checked.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) });
     }
     eprintln!(
@@ -97,37 +100,45 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `--base`: the findings in the files the change touches that weren't there before it.
+/// `--base`: the findings in the files and catalogs the change touches that weren't there before it.
 fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
-    let change = Change::since(&cli.root, rev)?;
+    let change = Change::since(&cli.root, rev, "json")?;
+    let manifests = catalogs::touched(&change);
     // Not a pass by default: the diff was read, and git has Rust files there.
-    if change.files() == 0 {
-        eprintln!("{}: no .rs file there changed since {}: nothing is added", cli.root.display(), change.base());
+    if change.files() == 0 && manifests.is_empty() {
+        eprintln!("{}: no .rs file and no catalog there changed since {}: nothing is added", cli.root.display(), change.base());
         return Ok(ExitCode::SUCCESS);
     }
     let names = words.names();
     let tree = change.now(&names)?;
     let listing = strings::list(&tree, words);
-    let mut checked = rules::check(&tree, &listing);
+    let mut text = rules::check(&tree, &listing);
+    let all = text.findings.len();
     // Without a finding there is none to have been there before.
-    let was = if checked.findings.is_empty() {
-        Vec::new()
-    } else {
+    if all > 0 {
         let was = change.was(&names)?;
-        rules::check(&was, &strings::list(&was, words)).findings
-    };
-    let what = |f: &Finding| format!("{}: {}", f.rule, f.message);
-    let sites: Vec<Site> = checked.findings.iter().map(|f| Site { what: what(f), file: f.file, line: f.line }).collect();
-    let mut added = change.added(&was.iter().map(what).collect::<Vec<_>>(), &sites)?.into_iter();
-    let all = checked.findings.len();
-    checked.findings.retain(|_| added.next().unwrap_or(true));
-    if !print(&findings(&tree, &checked)) {
+        let was = rules::check(&was, &strings::list(&was, words)).findings;
+        let what = |f: &Finding| format!("{}: {}", f.rule, f.message);
+        let sites: Vec<Site> = text.findings.iter().map(|f| Site { what: what(f), file: f.file.clone(), line: f.line }).collect();
+        let mut added = change.added(&was.iter().map(what).collect::<Vec<_>>(), &sites)?.into_iter();
+        text.findings.retain(|_| added.next().unwrap_or(true));
+    }
+    let found = catalogs::read_all(&manifests, &catalogs::on_disk).map_err(|causes| causes.join("\n"))?;
+    let mut catalogs = catalogs::check(&found.catalogs, None)?;
+    let all = all + catalogs.findings.len();
+    if !catalogs.findings.is_empty() {
+        let as_of = |causes: Vec<String>| format!("{}\nas of {}, which --base compares with", causes.join("\n"), change.base());
+        let was = catalogs::read_all(&manifests, &|path| change.text_before(path)).map_err(as_of)?;
+        catalogs.keep_new(&catalogs::check(&was.catalogs, None)?);
+    }
+    let checked = AllChecked::of(text, catalogs, found);
+    if !print(&findings(&checked)) {
         return Ok(ExitCode::from(NO_ANSWER));
     }
     unread(&tree);
     let new = checked.findings.len();
-    eprintln!("since {}, in the changed files only; {} more findings there aren't new", change.base(), all - new);
-    summary(&tree, &listing, &checked);
+    eprintln!("since {}, in the changed files and catalogs only; {} more findings there aren't new", change.base(), all - new);
+    summary(&tree, &listing, &checked, true);
     Ok(if new == 0 { ExitCode::SUCCESS } else { ExitCode::from(FOUND) })
 }
 
@@ -157,18 +168,42 @@ fn partly(listing: &Listing) -> usize {
     listing.not_read.iter().filter(|n| n.why == strings::Why::Partly).count()
 }
 
+/// What every rule found.
+struct AllChecked {
+    /// Of the code and the catalogs, by file, line and column.
+    findings: Vec<Finding>,
+    text: rules::Checked,
+    catalogs: catalogs::Checked,
+    found: catalogs::Found,
+}
+
+impl AllChecked {
+    fn of(mut text: rules::Checked, mut catalogs: catalogs::Checked, found: catalogs::Found) -> AllChecked {
+        let mut findings = std::mem::take(&mut text.findings);
+        findings.append(&mut catalogs.findings);
+        rules::sort(&mut findings);
+        AllChecked { findings, text, catalogs, found }
+    }
+}
+
+/// Runs every rule, or says which files couldn't be read.
+fn check(root: &Path, tree: &Tree, listing: &Listing) -> Result<AllChecked, String> {
+    let found = catalogs::read(root).map_err(|causes| causes.join("\n"))?;
+    let catalogs = catalogs::check(&found.catalogs, Some(tree))?;
+    Ok(AllChecked::of(rules::check(tree, listing), catalogs, found))
+}
+
 /// `src/ui.rs:12:20: untranslated-text: "Save" given to .label() is written in the code, not taken from a catalog`
-fn findings(tree: &Tree, checked: &Checked) -> String {
+fn findings(checked: &AllChecked) -> String {
     let mut out = String::new();
     for f in &checked.findings {
-        let path = tree.files.get(f.file).map_or_default(|f| f.path.display().to_string());
-        out.push_str(&format!("{path}:{}:{}: {}: {}\n", f.line, f.column, f.rule, f.message));
+        out.push_str(&format!("{}:{}:{}: {}: {}\n", f.file.display(), f.line, f.column, f.rule, f.message));
     }
     out
 }
 
 /// What was found, what wasn't checked and what wasn't read, each counted.
-fn summary(tree: &Tree, listing: &Listing, checked: &Checked) {
+fn summary(tree: &Tree, listing: &Listing, checked: &AllChecked, base: bool) {
     let partly = partly(listing);
     let count = |role: fn(&Role) -> bool| listing.literals.iter().filter(|l| role(&l.role)).count();
     eprintln!(
@@ -177,19 +212,39 @@ fn summary(tree: &Tree, listing: &Listing, checked: &Checked) {
          {} in test code\n\
          not read: {} literals given to code that isn't followed, {} arguments ({partly} of them in part), {} macros",
         checked.findings.len(),
-        checked.silenced,
+        checked.text.silenced,
         listing.literals.len(),
         listing.calls,
         tree.files.len(),
         count(|r| *r == Role::Key),
         listing.deciding,
-        checked.identifiers,
-        checked.no_letter,
+        checked.text.identifiers,
+        checked.text.no_letter,
         listing.in_tests,
         count(|r| matches!(r, Role::NotFollowed(_))),
         listing.not_read.len(),
         tree.unread.len(),
     );
+    for path in &checked.found.others {
+        eprintln!("{}: not read: isn't a list of rune-i18n's languages", path.display());
+    }
+    let catalogs = &checked.catalogs;
+    if base && checked.found.catalogs.is_empty() {
+        eprintln!("no catalog changed: none was checked");
+    } else if checked.found.catalogs.is_empty() {
+        eprintln!("no catalog (`locales.json`) there: no key and no translation was checked");
+    } else {
+        eprintln!(
+            "{} catalogs: {} keys in {} languages; placeholders not compared in {} messages with ICU arguments",
+            checked.found.catalogs.len(),
+            catalogs.keys,
+            catalogs.languages,
+            catalogs.icu,
+        );
+    }
+    if base {
+        eprintln!("not checked with --base: {}, which needs all the code", rules::UNUSED_KEY);
+    }
 }
 
 /// `src/ui.rs:12:20: label: "Save"`, and ` in format!` for a literal in a macro.

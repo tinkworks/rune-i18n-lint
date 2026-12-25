@@ -1,8 +1,8 @@
 //! What a change adds, for `--base REV`: the files it touches, as they are and as they were, and which findings are new.
 //!
-//! Nothing here knows a rule or a catalog, so that rune-a11y-lint can have it for its own `--base`.
+//! Nothing here knows a rule or what a catalog is, so that rune-a11y-lint can have it for its own `--base`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,8 @@ pub(crate) struct Change {
     was: Files,
     /// The blob each file that is there now was, by its path now.
     before: HashMap<PathBuf, String>,
+    /// The files that aren't Rust: each path that is there now, or was, with the blob it was.
+    others: BTreeMap<PathBuf, Option<String>>,
 }
 
 /// One file of `git diff --raw`: a path is there when that side is a plain file.
@@ -37,14 +39,15 @@ struct Touched {
 pub(crate) struct Site {
     /// What it says, without its place.
     pub(crate) what: String,
-    /// An index into the files of [`Change::now`].
-    pub(crate) file: usize,
+    /// With the root, as in [`Tree::files`].
+    pub(crate) file: PathBuf,
     pub(crate) line: usize,
 }
 
 impl Change {
-    /// What differs under `root` between the working tree, new files included, and where it left `rev`.
-    pub(crate) fn since(root: &Path, rev: &str) -> Result<Change, String> {
+    /// What differs under `root` between the working tree, new files included, and where it left `rev`: the Rust
+    /// files, and those with the extension `also`, which [`Change::others`] gives.
+    pub(crate) fn since(root: &Path, rev: &str, also: &str) -> Result<Change, String> {
         let meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
         let (dir, only) = if meta.is_file() {
             let dir = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -64,17 +67,26 @@ impl Change {
         // Only the files that matter: right after a checkout, git can't tell by its times that a file is as it was, and
         // reads each one it is asked about.
         let which = only.as_ref().map_or_else(|| ":(glob)**/*.rs".to_string(), |only| format!(":(literal){}", only.display()));
-        let args = ["diff", "--raw", "-z", "--no-abbrev", "-M", "--relative", "--no-color", "--no-ext-diff", &base, "--", &which];
+        let more = if only.is_some() { which.clone() } else { format!(":(glob)**/*.{also}") };
+        let args = ["diff", "--raw", "-z", "--no-abbrev", "-M", "--relative", "--no-color", "--no-ext-diff", &base, "--", &which, &more];
         let raw = git(&dir, &args, &[])?;
         let mut touched = parse_raw(&String::from_utf8_lossy(&raw))?;
-        let new = git(&dir, &["ls-files", "-z", "--others", "--exclude-standard", "--", &which], &[])?;
+        let new = git(&dir, &["ls-files", "-z", "--others", "--exclude-standard", "--", &which, &more], &[])?;
         touched.extend(paths(&new).map(|p| Touched { was: None, now: Some(p) }));
 
-        let wanted = |p: &Path| only.as_ref().map_or_else(|| is_read(p), |only| p == only);
+        let wanted = |p: &Path| only.as_ref().map_or_else(|| is_read(p, "rs"), |only| p == only);
+        let other = |p: &Path| only.is_none() && is_read(p, also);
+        let mut others = BTreeMap::new();
         let mut now = Vec::new();
         let mut blobs = Vec::new();
         let mut before = HashMap::new();
         for t in touched {
+            if let Some(path) = t.now.as_ref().filter(|p| other(p)) {
+                others.entry(path.clone()).or_insert(None);
+            }
+            if let Some((path, blob)) = t.was.as_ref().filter(|(p, _)| other(p)) {
+                others.insert(path.clone(), Some(blob.clone()));
+            }
             let was = t.was.filter(|(p, _)| wanted(p));
             let path = t.now.filter(|p| wanted(p) && !dir.join(p).is_dir());
             if let (Some((_, blob)), Some(path)) = (&was, &path) {
@@ -90,7 +102,7 @@ impl Change {
         }
         let now = now.into_iter().map(|p| on_disk(&dir, &p).map(|text| (p, text))).collect::<Result<_, _>>()?;
         let was = contents(&dir, blobs)?;
-        Ok(Change { root: root.to_path_buf(), dir, base, now, was, before })
+        Ok(Change { root: root.to_path_buf(), dir, base, now, was, before, others })
     }
 
     /// The first characters of the commit it is compared with.
@@ -101,6 +113,33 @@ impl Change {
     /// How many Rust files it changed or added.
     pub(crate) fn files(&self) -> usize {
         self.now.len()
+    }
+
+    /// The files that aren't Rust and are, or were, there, each with the root.
+    pub(crate) fn others(&self) -> impl Iterator<Item = PathBuf> {
+        self.others.keys().map(|p| self.root.join(p))
+    }
+
+    /// Whether `path` is under the root.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
+    /// The text of a file that isn't Rust as it was, or `None` when it wasn't there. `path` is with the root.
+    pub(crate) fn text_before(&self, path: &Path) -> Result<Option<String>, String> {
+        match path.strip_prefix(&self.root).ok().and_then(|p| self.others.get(p)) {
+            Some(None) => Ok(None),
+            Some(Some(blob)) => {
+                let text = git(&self.dir, &["cat-file", "blob", blob], &[]).map_err(|why| format!("{}: {why}", path.display()))?;
+                String::from_utf8(text).map(Some).map_err(|_| format!("{}: wasn't UTF-8 text", path.display()))
+            }
+            // The change doesn't touch it.
+            None => match std::fs::read_to_string(path) {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("{}: {e}", path.display())),
+            },
+        }
     }
 
     /// The files it touches as they are.
@@ -159,7 +198,7 @@ impl Change {
             same.entry(&s.what).or_default().push(i);
         }
         let mut added = vec![false; now.len()];
-        let mut written: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut written: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
         for (what, mut sites) in same {
             let old = old.get(what).copied().unwrap_or(0);
             let new = sites.len().saturating_sub(old);
@@ -167,10 +206,10 @@ impl Change {
                 let mut on_new_line = HashSet::new();
                 for &i in &sites {
                     let Some(s) = now.get(i) else { continue };
-                    if let std::collections::hash_map::Entry::Vacant(e) = written.entry(s.file) {
-                        e.insert(self.written(s.file)?);
+                    if let std::collections::hash_map::Entry::Vacant(e) = written.entry(s.file.as_path()) {
+                        e.insert(self.written(&s.file)?);
                     }
-                    if written.get(&s.file).is_some_and(|w| w.iter().any(|(from, to)| (*from..*to).contains(&s.line))) {
+                    if written.get(s.file.as_path()).is_some_and(|w| w.iter().any(|(from, to)| (*from..*to).contains(&s.line))) {
                         on_new_line.insert(i);
                     }
                 }
@@ -186,8 +225,12 @@ impl Change {
     }
 
     /// The lines of a file that the change wrote, each range without its end.
-    fn written(&self, file: usize) -> Result<Vec<(usize, usize)>, String> {
-        let Some((path, _)) = self.now.get(file) else { return Ok(Vec::new()) };
+    fn written(&self, file: &Path) -> Result<Vec<(usize, usize)>, String> {
+        let path = if self.dir == self.root {
+            file.strip_prefix(&self.root).unwrap_or(file)
+        } else {
+            Path::new(file.file_name().unwrap_or_default())
+        };
         let Some(blob) = self.before.get(path) else { return Ok(vec![(0, usize::MAX)]) };
         // A file named `*.rs` is only that file.
         let path = format!(":(literal){}", path.display());
@@ -286,12 +329,12 @@ fn on_disk(dir: &Path, path: &Path) -> Result<String, String> {
         .and_then(|b| String::from_utf8(b).map_err(|_| format!("{}: isn't UTF-8 text", path.display())))
 }
 
-/// Whether the reader reads `path` when it reads the whole root: a `.rs` file, and in none of the directories that
+/// Whether the reader reads `path` when it reads the whole root: one with its extension, and in none of the directories that
 /// [`rune_a11y_lint::read`] leaves out.
-fn is_read(path: &Path) -> bool {
+fn is_read(path: &Path, extension: &str) -> bool {
     let mut in_src = false;
     let dirs = path.parent().map_or_default(|p| p.components().collect::<Vec<_>>());
-    path.extension().is_some_and(|e| e == "rs")
+    path.extension().is_some_and(|e| e == extension)
         && dirs.iter().all(|c| {
             let name = c.as_os_str().to_string_lossy();
             let read = !name.starts_with('.') && (in_src || !matches!(&*name, "target" | "vendor" | "node_modules"));
@@ -320,20 +363,28 @@ mod tests {
 
     fn change(now: &[&str]) -> Change {
         let now = now.iter().map(|p| (PathBuf::from(p), String::new())).collect();
-        Change { root: "app".into(), dir: "app".into(), base: "b".into(), now, was: Vec::new(), before: HashMap::new() }
+        Change {
+            root: "app".into(),
+            dir: "app".into(),
+            base: "b".into(),
+            now,
+            was: Vec::new(),
+            before: HashMap::new(),
+            others: BTreeMap::new(),
+        }
     }
 
-    fn site(what: &str, file: usize, line: usize) -> Site {
-        Site { what: what.into(), file, line }
+    fn site(what: &str, file: &str, line: usize) -> Site {
+        Site { what: what.into(), file: Path::new("app").join(file), line }
     }
 
     #[test]
     fn what_was_there_is_not_added_wherever_it_is_now() {
         let c = change(&["a.rs", "b.rs"]);
         let was = ["Save".to_string(), "Gone".to_string()];
-        assert_eq!(c.added(&was, &[site("Save", 1, 9), site("New", 0, 1)]), Ok(vec![false, true]));
-        assert_eq!(c.added(&was, &[site("Save", 0, 1), site("Save", 1, 1)]).map(|a| a.iter().filter(|a| **a).count()), Ok(1));
-        assert_eq!(c.added(&[], &[site("Save", 0, 1), site("Save", 0, 2)]), Ok(vec![true, true]));
+        assert_eq!(c.added(&was, &[site("Save", "b.rs", 9), site("New", "a.rs", 1)]), Ok(vec![false, true]));
+        assert_eq!(c.added(&was, &[site("Save", "a.rs", 1), site("Save", "b.rs", 1)]).map(|a| a.iter().filter(|a| **a).count()), Ok(1));
+        assert_eq!(c.added(&[], &[site("Save", "a.rs", 1), site("Save", "a.rs", 2)]), Ok(vec![true, true]));
     }
 
     #[test]
@@ -370,10 +421,10 @@ mod tests {
     #[test]
     fn the_files_the_reader_leaves_out_are_no_part_of_a_change() {
         for path in ["a.rs", "src/ui/list.rs", "src/target/a.rs", "crates/x/src/vendor/a.rs"] {
-            assert!(is_read(Path::new(path)), "{path}");
+            assert!(is_read(Path::new(path), "rs"), "{path}");
         }
         for path in ["a.txt", "src/rs", ".git/a.rs", "target/a.rs", "vendor/x/src/a.rs", "src/.x/a.rs"] {
-            assert!(!is_read(Path::new(path)), "{path}");
+            assert!(!is_read(Path::new(path), "rs"), "{path}");
         }
     }
 
