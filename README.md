@@ -89,7 +89,10 @@ fn t(s: impl Into<String>) -> El { let s = s.into(); text(s).font(body()) }
 What a call gives that parameter is then read as a text builder's argument is, and the call counts as one of a text
 builder. A parameter isn't followed when the helper changes it (`text(s.trim())`, `mut s`, `&mut String`), gives its name to
 something else, or is itself passed by name (`.map(t)`). `text(s)` in the helper counts as not read unless every call of
-the helper is known and one is outside tests.
+the helper under the root is known and one is outside tests. A call may be out of sight when the helper's name is also
+called where the call can't be resolved (from `main.rs` to a helper in `lib.rs`, or through a `pub use`), is imported
+with `as`, or stands alone in a file that imports it, or everything (`*`), by a path that doesn't begin with `crate`,
+`self` or `super`. With `--base` it always counts as not read, unless the helper is a closure.
 
 It reads the source with the reader of [rune-a11y-lint](https://github.com/tinkworks/rune-a11y-lint), so a builder is
 Rune's by its name and import, and a function of the app named `text` isn't one. Its findings, silencing comments and
@@ -149,10 +152,10 @@ These it doesn't see, and doesn't count:
 
 On mek's `app` crate (mek at `eddb23b`, 38 files, 15,865 lines) it finds 449 untranslated texts among 551 literals from
 755 calls of text builders and helpers; 92 literals have no letter, 1 is like an identifier, 9 are given to code it doesn't
-follow, 430 arguments aren't read, 147 of those in part, and 1 macro definition isn't read. mek doesn't use `rune-i18n`, so
+follow, 441 arguments aren't read, 147 of those in part, and 1 macro definition isn't read. mek doesn't use `rune-i18n`, so
 it has no keys. Of 50 findings taken evenly, 44 are text of the interface; 6 are arguably wrong: the content of mek's sample
 data (an issue's text, a review comment, a change's title, a task, a line of code, an agent's name), which the app would show
-as it comes. That is 12 %. A run takes 0.15 s, the median of 11 runs of a release build on a 4-vCPU Intel Xeon at 2.30 GHz (Linux
+as it comes. That is 12 %. A run takes 0.22 s, the median of 21 runs of a release build on a 4-vCPU Intel Xeon at 2.10 GHz (Linux
 VM), 2026-12-25, `time rune-i18n-lint app` in mek's checkout.
 
 ## What it will answer

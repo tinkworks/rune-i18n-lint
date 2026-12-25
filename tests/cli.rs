@@ -284,6 +284,17 @@ fn base_reports_only_the_new_finding() {
     assert_eq!(repo.since("HEAD").0, Some(0));
 }
 
+/// A file the change doesn't touch may call the helper, so `text(s)` in it isn't read.
+#[test]
+fn base_does_not_know_every_call_of_a_helper() {
+    let helper = "use rune::{El, text};\npub fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(NAME) }\n";
+    let repo = Repo::new("base-helper", &[("app/src/ui.rs", &view(""))]);
+    repo.write(&[("app/src/text.rs", helper)]);
+    let (whole, base) = (repo.lint(&["app"]).2, repo.since("HEAD").2);
+    assert!(whole.contains("isn't followed, 1 arguments"), "{whole}");
+    assert!(base.contains("isn't followed, 2 arguments"), "{base}");
+}
+
 /// What isn't committed is part of the change, a new file too. What main got since isn't.
 #[test]
 fn base_compares_the_working_tree_with_where_the_branch_began() {

@@ -192,7 +192,7 @@ mod tests {
 
     fn checked(text: &str) -> (Tree, Checked) {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let checked = check(&tree, &strings::list(&tree, &Words::default()));
+        let checked = check(&tree, &strings::list(&tree, &Words::default(), true));
         (tree, checked)
     }
 

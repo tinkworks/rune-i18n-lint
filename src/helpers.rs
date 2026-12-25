@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use rune_a11y_lint::{Arg, ArgKind, Chain, Function, Kind, Start, Tree};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -15,14 +16,14 @@ use crate::roles;
 pub(crate) struct Helpers {
     /// A function's index in [`Tree::functions`] and a parameter's in [`Function::params`].
     text: HashSet<(usize, usize)>,
-    /// The functions of which every call is known, with at least one outside tests.
+    /// The functions of which every call in the tree is known, with at least one outside tests.
     all_calls_known: HashSet<usize>,
 }
 
 impl Helpers {
     /// Those whose parameter is one of `given`, the arguments of text builders with the chain each is in, and those that
-    /// pass one to such a helper.
-    pub(crate) fn of<'t>(tree: &'t Tree, given: impl Iterator<Item = (&'t Chain, &'t Arg)>) -> Helpers {
+    /// pass one to such a helper. `whole` is false when `tree` lacks files that may call them.
+    pub(crate) fn of<'t>(tree: &'t Tree, whole: bool, given: impl Iterator<Item = (&'t Chain, &'t Arg)>) -> Helpers {
         let mut calls: HashMap<usize, Vec<(&Chain, &[Arg])>> = HashMap::new();
         for chain in &tree.chains {
             if let Start::Function { function: Some(f), args, .. } = &chain.start {
@@ -44,19 +45,22 @@ impl Helpers {
         if helpers.text.is_empty() {
             return helpers;
         }
-        let mut named: HashMap<&str, usize> = HashMap::new();
+        let mut count: HashMap<&str, usize> = HashMap::new();
         for f in tree.functions.iter().filter(|f| f.kind == Kind::Function) {
-            *named.entry(&f.name).or_default() += 1;
+            *count.entry(&f.name).or_default() += 1;
         }
+        let called = |f: &usize| calls.get(f).is_some_and(|calls| calls.iter().any(|(chain, _)| !chain.test));
+        // The reader gives a call of a method on an element (`row().badge("New")`) without the function, and leaves
+        // open which of several with one name is called.
+        let alone = |f: &&Function| whole && f.kind == Kind::Function && count.get(f.name.as_str()) == Some(&1);
+        let candidates = helpers.text.iter().map(|(f, _)| *f).filter(called);
+        let single: HashSet<&str> = candidates.filter_map(|f| tree.functions.get(f)).filter(alone).map(|f| f.name.as_str()).collect();
+        let hidden = out_of_sight(tree, &single);
         let known = |f: &usize| {
-            // The reader gives a call of a method on an element (`row().badge("New")`) without the function, and leaves
-            // open which of several with one name is called.
-            let alone = tree.functions.get(*f).is_some_and(|function| match function.kind {
-                Kind::Closure => true,
-                Kind::Function => named.get(function.name.as_str()) == Some(&1),
-                _ => false,
-            });
-            alone && calls.get(f).is_some_and(|calls| calls.iter().any(|(chain, _)| !chain.test))
+            let function = tree.functions.get(*f);
+            called(f)
+                && function
+                    .is_some_and(|f| f.kind == Kind::Closure || (single.contains(f.name.as_str()) && !hidden.contains(f.name.as_str())))
         };
         helpers.all_calls_known = helpers.text.iter().map(|(f, _)| *f).filter(known).collect();
         helpers
@@ -70,6 +74,106 @@ impl Helpers {
     /// Whether `arg`, in `chain`, is a parameter whose every value is read where the function around it is called.
     pub(crate) fn read_at_calls(&self, tree: &Tree, chain: &Chain, arg: &Arg) -> bool {
         parameter(tree, chain, arg).is_some_and(|p| self.text.contains(&p) && self.all_calls_known.contains(&p.0))
+    }
+}
+
+/// Those of `names`, each of one function, that the tree's files also have where the reader didn't find a call of that
+/// function. It leaves out a call that it can't resolve, such as one through a re-export or from another crate of the
+/// package, so only the names in the source tell. A variable counts too in a file that may import the function.
+fn out_of_sight<'n>(tree: &Tree, names: &HashSet<&'n str>) -> HashSet<&'n str> {
+    let mut hidden = HashSet::new();
+    if names.is_empty() {
+        return hidden;
+    }
+    let mut calls: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for chain in &tree.chains {
+        if let Start::Function { function: Some(_), .. } = chain.start {
+            calls.entry(chain.place.file).or_default().insert(chain.place.bytes.start);
+        }
+    }
+    for (i, file) in tree.files.iter().enumerate() {
+        let Ok(tokens) = file.text.parse::<TokenStream>() else { return names.clone() };
+        let calls = calls.remove(&i).unwrap_or_default();
+        let mut found = Mentions { names, calls: &calls, hidden: &mut hidden, bare: HashSet::new(), imported: HashSet::new(), glob: false };
+        found.scan(tokens, None);
+        let Mentions { bare, imported, glob, .. } = found;
+        hidden.extend(bare.into_iter().filter(|name| glob || imported.contains(name)));
+    }
+    hidden
+}
+
+struct Mentions<'a, 'n> {
+    names: &'a HashSet<&'n str>,
+    /// Where the calls that the reader resolved begin in the file.
+    calls: &'a HashSet<usize>,
+    hidden: &'a mut HashSet<&'n str>,
+    /// Those that stand alone and aren't called: `.map(t)`, or a variable. It is the function only where the file imports
+    /// it: in the function's own module the reader finds it, and then the function is [`Function::passed`].
+    bare: HashSet<&'n str>,
+    /// Those that a `use` in the file names, and whether one has a `*`. Not one from `crate`, `self` or `super`: there the
+    /// reader finds a function by its name, whatever the path.
+    imported: HashSet<&'n str>,
+    glob: bool,
+}
+
+impl Mentions<'_, '_> {
+    /// Reads tokens, not syntax, so that what is in a macro is seen too. `import` is set inside a `use`:
+    /// whether it is from `crate`, `self` or `super`.
+    fn scan(&mut self, tokens: TokenStream, mut import: Option<bool>) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let punct = |i: Option<usize>, c: char| matches!(i.and_then(|i| tokens.get(i)), Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let word = |i: Option<usize>, w: &str| matches!(i.and_then(|i| tokens.get(i)), Some(TokenTree::Ident(n)) if n == w);
+        for (i, token) in tokens.iter().enumerate() {
+            let (before, after) = (|n: usize| i.checked_sub(n), |n: usize| i.checked_add(n));
+            match token {
+                TokenTree::Group(g) => self.scan(g.stream(), import),
+                TokenTree::Punct(p) if p.as_char() == ';' => import = None,
+                TokenTree::Punct(p) if p.as_char() == '*' => self.glob |= import == Some(false),
+                // Not `impl Fn() + use<'a>`.
+                TokenTree::Ident(n) if n == "use" => {
+                    let own = ["crate", "self", "super"].iter().any(|w| word(after(1), w));
+                    import = (!punct(after(1), '<')).then_some(own);
+                }
+                TokenTree::Ident(n) => {
+                    let Some(name) = self.names.get(n.to_string().trim_start_matches("r#")).copied() else { continue };
+                    let path = punct(after(1), ':') && punct(after(2), ':');
+                    let called = matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                        || (path && punct(after(3), '<'));
+                    if import == Some(false) {
+                        self.imported.insert(name);
+                    }
+                    let other = if import.is_some() {
+                        // Under its own name, its calls are seen by that name.
+                        !word(after(1), "as")
+                    } else {
+                        let declared = word(before(1), "fn") || word(before(1), "mod");
+                        // `x.t`, not `..t`; `'t`; `$t` in a macro's definition.
+                        let member = punct(before(1), '.') && !punct(before(2), '.');
+                        let marked = punct(before(1), '\'') || punct(before(1), '$');
+                        // `t: 1` and `t::other`.
+                        declared || member || marked || (!called && punct(after(1), ':'))
+                    };
+                    // Where its path begins: `ui::t`.
+                    let mut first = i;
+                    while let Some(at) = first.checked_sub(3)
+                        && punct(Some(at + 1), ':')
+                        && punct(Some(at + 2), ':')
+                        && matches!(tokens.get(at), Some(TokenTree::Ident(_)))
+                    {
+                        first = at;
+                    }
+                    let resolved = || tokens.get(first).is_some_and(|t| self.calls.contains(&t.span().byte_range().start));
+                    if !(other || called && resolved()) {
+                        if import.is_some() || called || first < i {
+                            self.hidden.insert(name);
+                        } else {
+                            self.bare.insert(name);
+                        }
+                    }
+                }
+                TokenTree::Literal(_) | TokenTree::Punct(_) => {}
+            }
+        }
     }
 }
 

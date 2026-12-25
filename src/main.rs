@@ -69,7 +69,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
         return added(cli, words, rev);
     }
     let tree = read(&cli.root, &words.names()).map_err(|why| why.to_string())?;
-    let listing = strings::list(&tree, words);
+    let listing = strings::list(&tree, words, true);
     if listing.calls == 0 {
         return Err(format!("{}: no text builder outside tests in {} files", cli.root.display(), tree.files.len()));
     }
@@ -112,13 +112,13 @@ fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
     }
     let names = words.names();
     let tree = change.now(&names)?;
-    let listing = strings::list(&tree, words);
+    let listing = strings::list(&tree, words, false);
     let mut text = rules::check(&tree, &listing);
     let all = text.findings.len();
     // Without a finding there is none to have been there before.
     if all > 0 {
         let was = change.was(&names)?;
-        let was = rules::check(&was, &strings::list(&was, words)).findings;
+        let was = rules::check(&was, &strings::list(&was, words, false)).findings;
         let what = |f: &Finding| format!("{}: {}", f.rule, f.message);
         let sites: Vec<Site> = text.findings.iter().map(|f| Site { what: what(f), file: f.file.clone(), line: f.line }).collect();
         let mut added = change.added(&was.iter().map(what).collect::<Vec<_>>(), &sites)?.into_iter();

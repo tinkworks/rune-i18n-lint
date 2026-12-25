@@ -69,14 +69,15 @@ pub(crate) struct Listing {
 }
 
 /// Every string literal given to one of the text builders `words` in `tree`, there or through a function's parameter, and
-/// every argument of one that isn't a literal.
-pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
+/// every argument of one that isn't a literal. `whole` is false when `tree` is only the files a change touches: others may
+/// call its functions.
+pub(crate) fn list(tree: &Tree, words: &Words, whole: bool) -> Listing {
     let mut literals = BTreeMap::new();
     let mut not_read = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
     let given = tree.chains.iter().flat_map(|c| text_calls(tree, words, c).flat_map(move |(_, _, args)| args.iter().map(move |a| (c, a))));
-    let helpers = Helpers::of(tree, given);
+    let helpers = Helpers::of(tree, whole, given);
     for chain in &tree.chains {
         let direct = text_calls(tree, words, chain).map(|(builder, method, args)| (builder, method, args.iter().collect()));
         for (builder, method, args) in helper_call(tree, words, &helpers, chain).into_iter().chain(direct) {
@@ -181,7 +182,7 @@ mod tests {
 
     fn listing(text: &str) -> (Tree, Listing) {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let listing = list(&tree, &Words::default());
+        let listing = list(&tree, &Words::default(), true);
         (tree, listing)
     }
 
@@ -324,6 +325,7 @@ mod tests {
             "fn t(s: &str) -> El { text(s.trim()) }",
             "fn t(s: &str) -> El { row().children(names().map(|s| text(s))) }",
             "fn t(s: &str) -> El { text(s) }\nfn all() -> El { row().children(names().map(t)) }",
+            "fn t(s: &str) -> El { text(s) }\nfn all() -> El { let f = t; f(\"All\") }",
         ] {
             let (found, not_read) = through(&format!("{helper}\nfn v() -> El {{ t(\"Save\") }}"));
             assert_eq!((found, not_read), (vec![], 1), "{helper}");
@@ -338,6 +340,60 @@ mod tests {
         assert_eq!(through(in_a_test), (vec![], 1));
         let two = "mod a { fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(\"A\") } }\nmod b { fn t(s: &str) -> El { row() } }";
         assert_eq!(through(two), (vec!["3:18 t A".into()], 1));
+    }
+
+    /// How many arguments aren't read in `files`, where `src/ui/text.rs` has the helper `t` and calls it once.
+    fn not_read_with(files: &[(&str, &str)], whole: bool) -> usize {
+        let helper = "use rune::{El, text};\npub fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(\"Here\") }";
+        let own = [("src/ui/text.rs", helper)];
+        let all = files.iter().chain(&own).map(|(path, text)| (PathBuf::from(path), (*text).to_string())).collect();
+        let tree = read_files(all, &Names::default()).expect("it parses");
+        list(&tree, &Words::default(), whole).not_read.len()
+    }
+
+    /// The reader leaves out a call that it can't resolve: `text(s)` then isn't read at every call.
+    #[test]
+    fn a_helper_with_a_call_out_of_sight_is_not_read() {
+        for (path, text) in [
+            ("src/main.rs", "use myapp::t;\nfn w() -> El { row().child(t(\"Save\")) }"),
+            ("src/main.rs", "fn w() -> El { row().child(myapp::t(\"Save\")) }"),
+            ("src/main.rs", "use myapp::t;\nfn w() -> El { row().children(names().map(t)) }"),
+            ("src/main.rs", "use myapp::*;\nfn w() -> El { row().children(names().map(t)) }"),
+            ("src/main.rs", "fn w() -> El { row().children(names().map(myapp::t)) }"),
+            ("src/main.rs", "use myapp::t as tr;\nfn w() -> El { tr(\"Save\") }"),
+            ("src/main.rs", "macro_rules! save { () => { t(\"Save\") } }"),
+            ("src/lib.rs", "mod ui;\nfn w() -> El { row().child(ui::t(\"Save\")) }"),
+        ] {
+            assert_eq!(not_read_with(&[("src/ui/mod.rs", "mod text;\npub use text::t;"), (path, text)], true), 1, "{text}");
+        }
+    }
+
+    /// A package's `main.rs` calls what its `lib.rs` has: one call there is found, the one in `main.rs` isn't.
+    #[test]
+    fn a_helper_of_the_library_called_from_main_is_not_read() {
+        let lib = "use rune::{El, text};\npub fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(\"Here\") }";
+        let main = "use myapp::t;\nfn w() -> El { rune::row().child(t(\"Save\")) }";
+        let not_read = |all: &[(&str, &str)]| {
+            let files = all.iter().map(|(p, t)| (PathBuf::from(p), (*t).to_string())).collect();
+            let tree = read_files(files, &Names::default()).expect("it parses");
+            list(&tree, &Words::default(), true).not_read.iter().map(|n| tree.show(&n.place)).collect::<Vec<_>>()
+        };
+        assert_eq!(not_read(&[("src/lib.rs", lib)]), Vec::<String>::new());
+        assert_eq!(not_read(&[("src/lib.rs", lib), ("src/main.rs", main)]), ["src/lib.rs:2:32"]);
+    }
+
+    #[test]
+    fn a_helper_is_read_at_its_calls_from_other_files() {
+        for text in [
+            "use crate::ui::text::t;\nfn w() -> El { t(\"Save\") }",
+            "fn w() -> El { crate::ui::text::t(\"Save\") }",
+            "use crate::ui::list;\nfn w() -> El { let t = now(); row().key(t) }",
+            "fn w<'t>(p: &'t P) -> El { row().key(p.t).key(P { t: 1 }) }",
+        ] {
+            assert_eq!(not_read_with(&[("src/view.rs", text)], true), 0, "{text}");
+            // With `--base`, a file that isn't read may call it.
+            assert_eq!(not_read_with(&[("src/view.rs", text)], false), 1, "{text}");
+        }
     }
 
     #[test]
@@ -355,7 +411,7 @@ mod tests {
             "headline(\"H\", \"id\").caption(\"C\").label(\"L\").child(text(\"T\")).child(Badge::new(\"id\").caption(\"B\")) }",
         );
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &words.names()).expect("it parses");
-        let l = list(&tree, &words);
+        let l = list(&tree, &words, true);
         let found: Vec<(&str, bool, &str)> = l.literals.iter().map(|l| (l.builder.as_str(), l.method, l.value.as_str())).collect();
         assert_eq!(found, [("headline", false, "H"), ("caption", true, "C"), ("caption", true, "B")]);
     }
