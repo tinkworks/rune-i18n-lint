@@ -48,6 +48,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/strings.rs`: the string literals given to text builders, from the chains that rune-a11y-lint's reader finds. The
   reader is a git dependency at a full commit of its `main` (`deny.toml` allows that one source); change it there, never
   here. To take a newer one, put its commit in `rev` in `Cargo.toml` and run `cargo update -p rune-a11y-lint`.
+- `src/methods.rs`: the app's own methods named as one of Rune's that take more arguments, and which of their parameters reach
+  a text builder.
 - `src/roles.rs`: what each literal in an argument is (the text, a key, given to other code), from the argument parsed
   again with `syn`. A key is the name given to `rune-i18n`'s `Key::named` or `PluralKey::named`, or to a lookup the
   `--config` file names, never guessed from its look.

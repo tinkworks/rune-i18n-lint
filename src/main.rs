@@ -8,6 +8,7 @@ mod config;
 mod json;
 mod lookups;
 mod macros;
+mod methods;
 mod roles;
 mod rules;
 mod shapes;
