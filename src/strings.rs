@@ -6,6 +6,7 @@ use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 use syn::Expr;
 
 use crate::config::Words;
+use crate::macros::Macros;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
 
@@ -93,6 +94,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
     let mut listing = Listing::default();
+    let macros = Macros::of(tree);
     for chain in &tree.chains {
         for (builder, method, args) in text_calls(tree, words, chain) {
             if chain.test {
@@ -103,7 +105,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(roles::of);
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());

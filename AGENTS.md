@@ -48,6 +48,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/roles.rs`: what each literal in an argument is (the text, a key, given to other code), from the argument parsed
   again with `syn`. A key is the name given to `rune-i18n`'s `Key::named` or `PluralKey::named`, never guessed from its
   look.
+- `src/macros.rs`: the app's `macro_rules!` macros that only give an argument to one of these (`t!("inbox.title")`), from
+  their tokens.
 - `src/shapes.rs`: what is done by hand in an argument (`glued-sentence`, `hand-plural`, `hand-format`), from the argument
   parsed with `syn`. `rune-i18n`'s methods are known by name and number of arguments.
 - `src/rules.rs`: the rules, and the `// i18n-ok(<rule>): <why>` comments, found by `src/comments.rs`.
