@@ -220,12 +220,217 @@ fn a_hand_rule_says_what_to_use_instead() {
     let out = run(&["tests/fixtures/hand_format_fails"]);
     assert!(
         stdout(&out).starts_with(
-            "tests/fixtures/hand_format_fails/src/lib.rs:10:29: hand-format: a number formatted by hand with `{:.2}`, given to text(): \
+            "tests/fixtures/hand_format_fails/src/lib.rs:10:29: hand-format: a number formatted by hand with `{:.2}` in `\"{:.2}\"`, given to text(): \
              use `I18n::decimal`, or `I18n::time` for a time\n"
         ),
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn a_config_names_the_text_builders() {
+    let config = ["--config", "tests/fixtures/renamed.toml"];
+    let out = run(&["tests/fixtures/renamed_fails", config[0], config[1]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let at = "tests/fixtures/renamed_fails/src/lib.rs";
+    let written = "is written in the code, not taken from a catalog";
+    let expected = [
+        format!("{at}:6:25: untranslated-text: \"Inbox\" given to headline() {written}\n"),
+        format!("{at}:6:42: untranslated-text: \"Messages show here\" given to .caption() {written}\n"),
+        format!("{at}:8:42: untranslated-text: \"Search mail\" given to .hint() {written}\n"),
+    ];
+    assert_eq!(stdout(&out), expected.concat());
+
+    let out = run(&["tests/fixtures/renamed_passes", config[0], config[1]]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()), "{}", stderr(&out));
+    assert!(stderr(&out).contains("0 findings, 1 silenced, among 4 string literals from 4 text builder calls"), "{}", stderr(&out));
+    // Without the config, nothing there is a text builder.
+    assert_eq!(run(&["tests/fixtures/renamed_passes"]).status.code(), Some(2));
+}
+
+#[test]
+fn a_config_that_is_wrong_is_no_answer() {
+    let dir = empty_dir("bad-config");
+    let config = dir.join("lint.toml");
+    std::fs::write(&config, "methods = [\"label\"]\nmethod = [\"hint\"]\n").expect("write");
+    let out = run(&["tests/fixtures/app", "--config", config.to_str().expect("a UTF-8 path")]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(2), String::new()));
+    let why = stderr(&out);
+    assert!(why.contains("lint.toml:2: `method` isn't known") && why.contains("nothing was checked"), "{why}");
+    let out = run(&["tests/fixtures/app", "--config", "tests/fixtures/not-there.toml"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// A git repository of its own, with one commit.
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new(name: &str, files: &[(&str, &str)]) -> Repo {
+        let repo = Repo(empty_dir(name));
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.write(files);
+        repo.commit();
+        repo
+    }
+
+    fn write(&self, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("make a directory");
+            std::fs::write(path, text).expect("write");
+        }
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "a change"]);
+    }
+
+    /// Reads no configuration of the machine.
+    fn git(&self, args: &[&str]) {
+        let config = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        let mut git = Command::new("git");
+        git.args(config).args(args).current_dir(&self.0).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        let out = git.output().expect("run git");
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    }
+
+    /// Runs `rune-i18n-lint app --base <rev>`, and gives the exit code, stdout and stderr.
+    fn since(&self, rev: &str) -> (Option<i32>, String, String) {
+        self.lint(&["app", "--base", rev])
+    }
+
+    fn lint(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_rune-i18n-lint")).args(args).current_dir(&self.0).output().expect("run rune-i18n-lint");
+        (out.status.code(), stdout(&out), stderr(&out))
+    }
+}
+
+fn view(body: &str) -> String {
+    format!("use rune::{{El, row, text}};\nfn view(s: &S) -> El {{\n    row()\n{body}\n}}\n")
+}
+
+fn finding(at: &str, text: &str) -> String {
+    format!("app/src/{at}: untranslated-text: \"{text}\" given to text() is written in the code, not taken from a catalog\n")
+}
+
+#[test]
+fn base_reports_only_the_new_finding() {
+    let (old, other) = (view("        .child(text(\"Old\"))"), view("        .child(text(\"Untouched\"))"));
+    let repo = Repo::new("base-new", &[("app/src/ui.rs", &old), ("app/src/other.rs", &other)]);
+    repo.write(&[("app/src/ui.rs", &view("        .child(text(\"New\"))\n        .child(text(\"Old\"))"))]);
+    repo.commit();
+    let (code, out, err) = repo.since("HEAD^");
+    assert_eq!((code, out), (Some(1), finding("ui.rs:4:21", "New")), "{err}");
+    assert!(err.contains("1 more findings there aren't new") && err.contains("in 1 files"), "{err}");
+    // The whole tree has all three, and the change since now has none.
+    assert_eq!(repo.lint(&["app"]).1.lines().count(), 3);
+    assert_eq!(repo.since("HEAD").0, Some(0));
+}
+
+/// One text made by hand in the place of another is new: a finding says which text it is.
+#[test]
+fn base_reports_a_hand_plural_that_replaces_another() {
+    let plural = |of: &str| view(&format!("        .child(text(if s.{of} == 1 {{ I18N.text(ONE) }} else {{ I18N.text(MANY) }}))"));
+    let repo = Repo::new("base-plural", &[("app/src/ui.rs", &plural("unread"))]);
+    repo.write(&[("app/src/ui.rs", &plural("drafts"))]);
+    let (code, out, err) = repo.since("HEAD");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        out.starts_with("app/src/ui.rs:4:21: hand-plural: ") && out.contains("`if s.drafts == 1 {") && out.lines().count() == 1,
+        "{out}"
+    );
+}
+
+/// What isn't committed is part of the change, a new file too. What main got since isn't.
+#[test]
+fn base_compares_the_working_tree_with_where_the_branch_began() {
+    let repo = Repo::new("base-tree", &[("app/src/ui.rs", &view("        .child(text(\"Old\"))"))]);
+    repo.git(&["checkout", "-q", "-b", "work"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write(&[("app/src/ui.rs", &view(""))]);
+    repo.commit();
+    repo.git(&["checkout", "-q", "work"]);
+    repo.write(&[("app/src/new.rs", &view("        .child(text(\"New\"))")), ("app/target/built.rs", "not Rust")]);
+    let (code, out, err) = repo.since("main");
+    assert_eq!((code, out), (Some(1), finding("new.rs:4:21", "New")), "{err}");
+}
+
+#[test]
+fn code_that_moved_adds_nothing() {
+    let body = "        .child(text(\"One\"))\n        .child(text(\"Two\"))";
+    let repo = Repo::new("base-moved", &[("app/src/ui.rs", &view(body)), ("app/src/b.rs", &view("        .child(text(\"Three\"))"))]);
+    repo.git(&["mv", "app/src/ui.rs", "app/src/renamed.rs"]);
+    std::fs::remove_file(repo.0.join("app/src/b.rs")).expect("remove");
+    repo.write(&[("app/src/c.rs", &view("        .gap(2.0)\n        .child(text(\"Three\"))"))]);
+    repo.commit();
+    let (code, out, err) = repo.since("HEAD^");
+    assert_eq!((code, out), (Some(0), String::new()), "{err}");
+}
+
+/// The same text again is one finding more: the one on the line the change wrote. And a comment that is gone, on a line
+/// the change didn't write.
+#[test]
+fn a_second_one_of_the_same_and_a_lost_comment_are_new() {
+    let silenced = "        // i18n-ok(untranslated-text): a name\n        .child(text(\"mek\"))";
+    let repo = Repo::new("base-again", &[("app/src/ui.rs", &view(&format!("        .child(text(\"Save\"))\n{silenced}")))]);
+    let now = "        .gap(1.0).child(text(\"Save\"))\n        .child(text(\"Save\"))\n        .child(text(\"mek\"))";
+    repo.write(&[("app/src/ui.rs", &view(now))]);
+    let (code, out, err) = repo.since("HEAD");
+    assert_eq!((code, out), (Some(1), finding("ui.rs:4:30", "Save") + &finding("ui.rs:6:21", "mek")), "{err}");
+}
+
+/// The file that says `probes.rs` is only for tests isn't in the change.
+#[test]
+fn base_knows_a_test_module_declared_in_another_file() {
+    let lib = "#[cfg(test)]\nmod probes;\nmod broken_elsewhere;\n";
+    let repo = Repo::new("base-tests", &[("app/src/lib.rs", lib), ("app/src/broken_elsewhere.rs", "fn {")]);
+    repo.write(&[("app/src/probes.rs", &view("        .child(text(\"In a test\"))"))]);
+    let (code, out, err) = repo.since("HEAD");
+    assert_eq!((code, out), (Some(0), String::new()), "{err}");
+    assert!(err.contains("1 in test code") && err.contains("in 1 files"), "{err}");
+}
+
+#[test]
+fn a_change_without_rust_adds_nothing_and_says_so() {
+    let repo = Repo::new("base-docs", &[("app/src/ui.rs", &view("        .child(text(\"Old\"))")), ("docs/a.md", "a")]);
+    repo.write(&[("docs/a.md", "b"), ("app/notes.md", "c")]);
+    repo.commit();
+    let (code, out, err) = repo.since("HEAD^");
+    assert_eq!((code, out), (Some(0), String::new()), "{err}");
+    assert!(err.contains("app: no .rs file and no catalog there changed since "), "{err}");
+}
+
+#[test]
+fn base_without_an_answer_says_why() {
+    let repo = Repo::new("base-none", &[("app/src/ui.rs", &view("")), ("docs/a.md", "a")]);
+    for (args, why) in [
+        (["app", "--base", "nope"], "--base nope: "),
+        (["app", "--base=--output=x", "--config=/dev/null"], "isn't a commit"),
+        (["docs", "--base", "HEAD"], "docs: git has no .rs file there"),
+        (["gone", "--base", "HEAD"], "gone: "),
+    ] {
+        let (code, out, err) = repo.lint(&args);
+        assert_eq!((code, out), (Some(2), String::new()), "{args:?}: {err}");
+        assert!(err.contains(why) && err.contains("nothing was checked"), "{args:?}: {err}");
+    }
+    repo.write(&[("app/src/ui.rs", "fn {")]);
+    let (code, _, err) = repo.since("HEAD");
+    assert!(code == Some(2) && err.contains("app/src/ui.rs"), "{err}");
+    // No commit in common.
+    repo.git(&["checkout", "-q", "--orphan", "alone"]);
+    repo.commit();
+    let (code, _, err) = repo.since("main");
+    assert!(code == Some(2) && err.contains("shares no commit"), "{err}");
+}
+
+#[test]
+fn base_on_one_file() {
+    let repo = Repo::new("base-file", &[("app/src/ui.rs", &view("")), ("app/src/b.rs", &view(""))]);
+    repo.write(&[("app/src/ui.rs", &view(".child(text(\"New\"))")), ("app/src/b.rs", &view(".child(text(\"Not asked for\"))"))]);
+    let (code, out, err) = repo.lint(&["app/src/ui.rs", "--base", "HEAD"]);
+    assert_eq!((code, out), (Some(1), finding("ui.rs:4:13", "New")), "{err}");
 }
 
 /// Two languages and one finding of each kind. A message that isn't valid ICU is Rune's codegen's to reject.
@@ -284,4 +489,41 @@ fn a_catalog_that_cannot_be_read_is_no_answer() {
     let out = run(&[root]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stderr(&out).contains("locales.json: not read") && stderr(&out).contains("no catalog"), "{}", stderr(&out));
+}
+
+/// A catalog with two mistakes before the change, and another catalog the change leaves alone.
+#[test]
+fn base_reports_what_is_new_in_a_catalog() {
+    let manifest = r#"{ "layers": ["ui"], "locales": [{ "id": "en" }, { "id": "de" }] }"#;
+    let view = view("        .child(text(I18N.text(Key::named(KEYS, \"a\"))))");
+    let repo = Repo::new(
+        "base-catalog",
+        &[
+            ("app/src/ui.rs", &view),
+            ("app/i18n/locales.json", manifest),
+            ("app/i18n/ui/en.json", "{\n\"a\": \"A {{n}}\",\n\"b\": \"B\"\n}"),
+            ("app/i18n/ui/de.json", "{\n\"a\": \"A\"\n}"),
+            ("app/other/locales.json", manifest),
+            ("app/other/ui/en.json", "not JSON"),
+        ],
+    );
+    repo.write(&[("app/i18n/ui/en.json", "{\n\"new\": \"New\",\n\"a\": \"A {{n}}\",\n\"b\": \"B\"\n}")]);
+    repo.commit();
+    let (code, out, err) = repo.since("HEAD^");
+    assert_eq!((code, out.as_str()), (Some(1), "app/i18n/ui/en.json:2:1: missing-key: \"new\" has no message in de\n"), "{err}");
+    assert!(err.contains("2 more findings there aren't new") && err.contains("1 catalogs: 3 keys in 2 languages"), "{err}");
+    assert!(err.contains("not checked with --base: unused-key"), "{err}");
+
+    // A change of the code alone reads no catalog.
+    repo.write(&[("app/src/ui.rs", &view.replace("row()", "row().gap(1.0)"))]);
+    let (code, _, err) = repo.since("HEAD");
+    assert!(code == Some(0) && err.contains("no catalog changed"), "{err}");
+
+    // A new catalog has nothing that was there before, and a language that is gone is as wrong as one never there.
+    repo.commit();
+    std::fs::remove_file(repo.0.join("app/i18n/ui/de.json")).expect("remove");
+    repo.write(&[("app/more/locales.json", manifest), ("app/more/ui/en.json", "{\"m\": \"M\"}")]);
+    let (code, out, err) = repo.since("HEAD");
+    let missing = |at: &str, key: &str| format!("app/{at}: missing-key: \"{key}\" has no message in de\n");
+    assert_eq!((code, out), (Some(1), missing("i18n/ui/en.json:3:1", "a") + &missing("more/ui/en.json:1:2", "m")), "{err}");
 }

@@ -1,6 +1,8 @@
 //! Text put together or formatted by hand in an argument of a text builder: a sentence joined from pieces, a plural
 //! chosen by comparing with 1, a number, date or list formatted without `rune-i18n`.
 
+use std::ops::Range;
+
 use proc_macro2::{TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -39,6 +41,8 @@ pub(crate) struct Shape {
     pub(crate) rule: &'static str,
     /// Its first byte in the argument.
     pub(crate) at: usize,
+    /// The bytes of the whole expression it is.
+    pub(crate) source: Range<usize>,
     /// What was done by hand.
     pub(crate) what: String,
     /// What to do instead.
@@ -59,13 +63,13 @@ struct Shapes {
 }
 
 impl Shapes {
-    fn add(&mut self, rule: &'static str, at: &impl Spanned, what: String, instead: &'static str) {
-        self.found.push(Shape { rule, at: at.span().byte_range().start, what, instead });
+    fn add(&mut self, rule: &'static str, at: &impl Spanned, whole: &impl Spanned, what: String, instead: &'static str) {
+        self.found.push(Shape { rule, at: at.span().byte_range().start, source: whole.span().byte_range(), what, instead });
     }
 
     fn plural(&mut self, at: &impl Spanned) {
         let instead = "other languages have other plural forms: use a plural message (`I18n::plural`)";
-        self.add(HAND_PLURAL, at, "a plural chosen by comparing with 1".to_string(), instead);
+        self.add(HAND_PLURAL, at, at, "a plural chosen by comparing with 1".to_string(), instead);
     }
 
     /// An `if` and each `else if` after it: one plural at most.
@@ -92,7 +96,7 @@ impl Shapes {
         let by_hand = placeholders(&text).into_iter().find(Placeholder::formats_number);
         if let Some(p) = by_hand {
             let what = format!("a number formatted by hand with `{{:{}}}`", p.spec);
-            self.add(HAND_FORMAT, template, what, "use `I18n::decimal`, or `I18n::time` for a time");
+            self.add(HAND_FORMAT, template, template, what, "use `I18n::decimal`, or `I18n::time` for a time");
         }
     }
 
@@ -109,10 +113,10 @@ impl Shapes {
         };
         if date {
             let what = format!("a date formatted by hand with `.{name}()`");
-            self.add(HAND_FORMAT, &m.method, what, "use `I18n::date`, `I18n::time` or `I18n::date_time`");
+            self.add(HAND_FORMAT, &m.method, m, what, "use `I18n::date`, `I18n::time` or `I18n::date_time`");
         } else if let (true, "join", Some(given)) = (list, name.as_str(), given) {
             let what = format!("a list joined by hand with `.join({given:?})`");
-            self.add(HAND_FORMAT, &m.method, what, "use `I18n::list` or `I18n::list_or`");
+            self.add(HAND_FORMAT, &m.method, m, what, "use `I18n::list` or `I18n::list_or`");
         }
     }
 }
@@ -125,7 +129,7 @@ impl<'ast> Visit<'ast> for Shapes {
             && glued(e)
         {
             let what = format!("translated text joined with other pieces by {by}");
-            self.add(GLUED_SENTENCE, e, what, "another language may order them differently: make it one message with placeholders");
+            self.add(GLUED_SENTENCE, e, e, what, "another language may order them differently: make it one message with placeholders");
             self.glued = true;
         }
         match e {
@@ -336,21 +340,24 @@ fn pieces(e: &Expr, out: &mut Vec<Piece>) {
             pieces(&b.left, out);
             pieces(&b.right, out);
         }
-        // One of several: one piece, or none when each is only a sign.
         Expr::If(i) => {
-            let mut any = Vec::new();
+            let mut then = Vec::new();
             if let Some(Stmt::Expr(e, None)) = i.then_branch.stmts.last() {
-                pieces(e, &mut any);
+                pieces(e, &mut then);
             }
+            let mut other = Vec::new();
             if let Some((_, e)) = &i.else_branch {
-                pieces(e, &mut any);
+                pieces(e, &mut other);
             }
-            out.extend(one_of(&any));
+            one_of(&[then, other], out);
         }
         Expr::Match(m) => {
-            let mut any = Vec::new();
-            m.arms.iter().for_each(|a| pieces(&a.body, &mut any));
-            out.extend(one_of(&any));
+            let arm = |a: &syn::Arm| {
+                let mut arm = Vec::new();
+                pieces(&a.body, &mut arm);
+                arm
+            };
+            one_of(&m.arms.iter().map(arm).collect::<Vec<_>>(), out);
         }
         Expr::MethodCall(m) if message(m) => out.push(Piece::Translated),
         Expr::MethodCall(m) if m.args.is_empty() && KEEP_RECEIVER.iter().any(|k| m.method == k) => pieces(&m.receiver, out),
@@ -361,6 +368,7 @@ fn pieces(e: &Expr, out: &mut Vec<Piece>) {
             out.push(if on.contains(&Piece::Translated) { Piece::Translated } else { Piece::Other });
         }
         Expr::Call(c) => match c.args.first() {
+            None if ends_with(&path(c), &["String", "new"]) => {}
             Some(a) if c.args.len() == 1 && KEEP.iter().any(|k| ends_with(&path(c), k)) => pieces(a, out),
             _ => out.push(if c.args.iter().any(names_message) { Piece::Translated } else { Piece::Other }),
         },
@@ -373,8 +381,20 @@ fn pieces(e: &Expr, out: &mut Vec<Piece>) {
     }
 }
 
-fn one_of(any: &[Piece]) -> Option<Piece> {
-    [Piece::Translated, Piece::Other].into_iter().find(|p| any.contains(p))
+/// The pieces of a choice: one, or none when each branch is only a sign. It is kept apart from what is before or after it
+/// when each branch with something in it is.
+fn one_of(branches: &[Vec<Piece>], out: &mut Vec<Piece>) {
+    let apart = |end: fn(&[Piece]) -> Option<&Piece>| {
+        let mut ends = branches.iter().filter_map(|b| end(b)).peekable();
+        ends.peek().is_some() && ends.all(|p| *p == Piece::Apart)
+    };
+    if apart(<[Piece]>::first) {
+        out.push(Piece::Apart);
+    }
+    out.extend([Piece::Translated, Piece::Other].into_iter().find(|p| branches.iter().any(|b| b.contains(p))));
+    if apart(<[Piece]>::last) {
+        out.push(Piece::Apart);
+    }
 }
 
 /// The pieces of a literal: one for the words between two signs that keep texts apart.
@@ -508,6 +528,7 @@ mod tests {
             "I18N.text(SAVE).to_uppercase() + s.name",
             r#"format!("{}{}", I18N.text(SAVE), if s.on { " now" } else { "" })"#,
             r#"format!("{} · {} {}", s.n, I18N.text(SAVE), s.name)"#,
+            r#"format!("{}{}", I18N.text(SAVE), if s.late { " · 2h" } else { " now" })"#,
             r#"String::from(I18N.text(SAVE)) + match s.k { K::A => I18N.text(A), _ => "" }"#,
         ] {
             assert_eq!(rules(glued), [GLUED_SENTENCE], "{glued}");
@@ -522,6 +543,9 @@ mod tests {
             r#"format!("{}{}", I18N.text(SAVE), if s.open { "▾" } else { "▸" })"#,
             r#"format!("{} · {}", I18N.text(SAVE), s.name)"#,
             r#"format!("{}\n{}", I18N.text(SAVE), I18N.text(ALL))"#,
+            r#"format!("{}{}", I18N.text(SAVE), if s.open { " ▾".to_string() } else { String::new() })"#,
+            r#"format!("{}{}", I18N.text(SAVE), if s.late { " · 2h" } else { "" })"#,
+            r#"format!("{}{}", match s.k { K::A => "New · ", _ => "" }, I18N.text(SAVE))"#,
             r#"I18N.format(BY, &[("name", &s.name)])"#,
             r#"format!("{} unread", s.n)"#,
             "s.a + s.b",

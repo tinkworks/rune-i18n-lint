@@ -67,7 +67,7 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
         }
     }
     found.extend(listing.by_hand.iter().map(|b| {
-        let message = format!("{}, given to {}: {}", b.shape.what, called(&b.builder), b.shape.instead);
+        let message = format!("{} in `{}`, given to {}: {}", b.shape.what, b.written, called(&b.builder, b.method), b.shape.instead);
         (b.file, Finding { rule: b.shape.rule, file: path(b.file), line: b.line, column: b.column, message })
     }));
     let mut used = HashSet::new();
@@ -117,7 +117,7 @@ fn shown(l: &Literal) -> String {
         Some((at, _)) => format!("{:?}...", &l.value[..at]),
         None => format!("{:?}", l.value),
     };
-    let builder = called(&l.builder);
+    let builder = called(&l.builder, l.method);
     match &l.in_macro {
         Some(m) => format!("{value} in {m}!, given to {builder},"),
         None => format!("{value} given to {builder}"),
@@ -125,8 +125,8 @@ fn shown(l: &Literal) -> String {
 }
 
 /// `text()`, `.label()`.
-fn called(builder: &str) -> String {
-    if builder == "text" { "text()".to_string() } else { format!(".{builder}()") }
+fn called(builder: &str, method: bool) -> String {
+    if method { format!(".{builder}()") } else { format!("{builder}()") }
 }
 
 /// For each line of `text`, the silencing comment for `rule` on it or in the comments right above it, the nearest first:
@@ -198,6 +198,7 @@ mod tests {
     use rune_a11y_lint::{Names, read_files};
 
     use super::*;
+    use crate::config::Words;
     use crate::strings;
 
     /// `line:column rule: message`, for each finding in `text`.
@@ -207,7 +208,7 @@ mod tests {
 
     fn checked(text: &str) -> (Tree, Checked) {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), text.to_string())], &Names::default()).expect("it parses");
-        let checked = check(&tree, &strings::list(&tree));
+        let checked = check(&tree, &strings::list(&tree, &Words::default()));
         (tree, checked)
     }
 

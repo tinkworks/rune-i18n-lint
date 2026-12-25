@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use proc_macro2::{TokenStream, TokenTree};
 use rune_a11y_lint::Tree;
 
+use crate::change::Change;
 use crate::json::{self, Json};
 use crate::rules::{Finding, MISSING_KEY, PLACEHOLDER_MISMATCH, UNUSED_KEY};
 
@@ -33,6 +34,8 @@ pub(crate) struct Found {
 
 #[derive(Debug)]
 pub(crate) struct Catalog {
+    /// Its `locales.json`.
+    manifest: PathBuf,
     source: Locale,
     /// Every language but the source.
     rest: Vec<Locale>,
@@ -58,6 +61,8 @@ struct Message {
 #[derive(Debug, Default)]
 pub(crate) struct Checked {
     pub(crate) findings: Vec<Finding>,
+    /// For each finding, what is wrong, one by one: `"inbox.empty" has no message in de, fr` is two.
+    facts: Vec<Vec<String>>,
     /// Keys of the source languages.
     pub(crate) keys: usize,
     /// Languages of all catalogs, the source ones too.
@@ -74,11 +79,48 @@ pub(crate) fn read(root: &Path) -> Result<Found, Vec<String>> {
         list(root, false, &mut manifests, &mut causes);
     }
     manifests.sort();
+    if !causes.is_empty() {
+        return Err(causes);
+    }
+    read_all(&manifests, &on_disk)
+}
+
+/// The text of a file, or `None` when there is none.
+type Load<'l> = &'l dyn Fn(&Path) -> Result<Option<String>, String>;
+
+pub(crate) fn on_disk(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The manifest of each catalog that has a file `change` touches, in the order of their paths. It may be there on one
+/// side only.
+pub(crate) fn touched(change: &Change) -> Vec<PathBuf> {
+    let files: BTreeSet<PathBuf> = change.others().collect();
+    let around = files.iter().flat_map(|f| f.ancestors().skip(1).map(|dir| dir.join(MANIFEST)));
+    let found: BTreeSet<PathBuf> = around.filter(|m| files.contains(m) || (change.holds(m) && m.is_file())).collect();
+    found.into_iter().collect()
+}
+
+/// The catalogs of `manifests`, but those that aren't there, with each file's text from `load`.
+pub(crate) fn read_all(manifests: &[PathBuf], load: Load<'_>) -> Result<Found, Vec<String>> {
     let mut found = Found::default();
+    let mut causes = Vec::new();
     for path in manifests {
-        match catalog(&path) {
+        let manifest = match json(path, load) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => continue,
+            Err(why) => {
+                causes.push(why);
+                continue;
+            }
+        };
+        match catalog(path, &manifest, load) {
             Ok(Some(c)) => found.catalogs.push(c),
-            Ok(None) => found.others.push(path),
+            Ok(None) => found.others.push(path.clone()),
             Err(why) => causes.push(why),
         }
     }
@@ -111,8 +153,7 @@ fn list(dir: &Path, in_src: bool, found: &mut Vec<PathBuf>, causes: &mut Vec<Str
 }
 
 /// The catalog whose manifest is `path`, or `None` when that file isn't Rune's.
-fn catalog(path: &Path) -> Result<Option<Catalog>, String> {
-    let manifest = load(path)?.ok_or_else(|| format!("{}: not found", path.display()))?;
+fn catalog(path: &Path, manifest: &Json, load: Load<'_>) -> Result<Option<Catalog>, String> {
     let Some(locales) = manifest.get("locales").and_then(Json::array) else { return Ok(None) };
     if locales.first().is_none_or(|l| l.get("id").is_none()) {
         return Ok(None);
@@ -126,7 +167,7 @@ fn catalog(path: &Path) -> Result<Option<Catalog>, String> {
         let tag = normal(l.get("tag").and_then(Json::string).unwrap_or(id));
         let mut messages = BTreeMap::new();
         for layer in &layers {
-            layer_messages(&dir.join(layer).join(format!("{id}.json")), &mut messages)?;
+            layer_messages(&dir.join(layer).join(format!("{id}.json")), &mut messages, load)?;
         }
         read.push(Locale { id: id.to_string(), tag, messages });
     }
@@ -134,12 +175,12 @@ fn catalog(path: &Path) -> Result<Option<Catalog>, String> {
     if source.messages.is_empty() {
         return Err(format!("{}: the source language `{}` has no message in any layer", path.display(), source.id));
     }
-    Ok(Some(Catalog { source, rest: read }))
+    Ok(Some(Catalog { manifest: path.to_path_buf(), source, rest: read }))
 }
 
 /// Puts the messages of one file over those of the layers before it. No file is no message.
-fn layer_messages(path: &Path, messages: &mut BTreeMap<String, Message>) -> Result<(), String> {
-    let Some(json) = load(path)? else { return Ok(()) };
+fn layer_messages(path: &Path, messages: &mut BTreeMap<String, Message>, load: Load<'_>) -> Result<(), String> {
+    let Some(json) = json(path, load)? else { return Ok(()) };
     let Json::Object(members) = json else { return Err(format!("{}: isn't a JSON object", path.display())) };
     // The last of two members with one name counts, also when it isn't a string and so is no message.
     let last: BTreeMap<String, (usize, usize, Json)> = members.into_iter().map(|(n, v)| (n.text, (n.line, n.column, v))).collect();
@@ -152,36 +193,52 @@ fn layer_messages(path: &Path, messages: &mut BTreeMap<String, Message>) -> Resu
 }
 
 /// The JSON in `path`, or `None` when there is no such file.
-fn load(path: &Path) -> Result<Option<Json>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => json::parse(&text).map(Some).map_err(|why| format!("{}:{why}", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+fn json(path: &Path, load: Load<'_>) -> Result<Option<Json>, String> {
+    let Some(text) = load(path)? else { return Ok(None) };
+    json::parse(&text).map(Some).map_err(|why| format!("{}:{why}", path.display()))
 }
 
 fn normal(tag: &str) -> String {
     tag.trim().split(['-', '_']).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>().join("-")
 }
 
-/// Every finding in `catalogs`, whose keys the code of `tree` uses.
-pub(crate) fn check(catalogs: &[Catalog], tree: &Tree) -> Result<Checked, String> {
+/// Every finding in `catalogs`, whose keys the code of `tree` uses. Without a tree, `unused-key` isn't checked.
+pub(crate) fn check(catalogs: &[Catalog], tree: Option<&Tree>) -> Result<Checked, String> {
     let mut checked = Checked::default();
     if catalogs.is_empty() {
         return Ok(checked);
     }
-    let named = Named::of(tree)?;
+    let named = tree.map(Named::of).transpose()?;
     for c in catalogs {
         checked.keys += c.source.messages.len();
         checked.languages += 1 + c.rest.len();
         c.placeholders(&mut checked);
-        c.missing(&mut checked.findings);
-        c.unused(&named, &mut checked.findings);
+        c.missing(&mut checked);
+        if let Some(named) = &named {
+            c.unused(named, &mut checked);
+        }
     }
     Ok(checked)
 }
 
+impl Checked {
+    /// Keeps only the findings that say something is wrong that `was` doesn't say.
+    pub(crate) fn keep_new(&mut self, was: &Checked) {
+        let old: HashSet<&String> = was.facts.iter().flatten().collect();
+        let mut new = self.facts.iter().map(|facts| facts.iter().any(|f| !old.contains(f)));
+        self.findings.retain(|_| new.next().unwrap_or(true));
+        self.facts.retain(|facts| facts.iter().any(|f| !old.contains(f)));
+    }
+}
+
 impl Catalog {
+    /// Adds a finding at `m`, about `key`. `wrong` is each thing that is wrong with it.
+    fn add(&self, checked: &mut Checked, m: &Message, rule: &'static str, key: &str, wrong: Vec<String>, message: String) {
+        let fact = |w: String| format!("{}: {rule}: {key:?}: {w}", self.manifest.display());
+        checked.facts.push(wrong.into_iter().map(fact).collect());
+        checked.findings.push(Finding { rule, file: m.file.clone(), line: m.line, column: m.column, message });
+    }
+
     /// The base and category of `key` when it is a form of a plural: the source has `base.one` and `base.other`.
     fn plural<'k>(&self, key: &'k str) -> Option<(&'k str, &'k str)> {
         let (base, category) = key.rsplit_once('.')?;
@@ -220,13 +277,16 @@ impl Catalog {
                     why.push(format!("lacks {}, which {} has", braced(&lacking), self.source.id));
                 }
                 if !why.is_empty() {
-                    checked.findings.push(m.finding(PLACEHOLDER_MISMATCH, format!("{key:?} in {} {}", locale.id, why.join(", and "))));
+                    let has = extra.iter().map(|n| format!("{} has {n}", locale.id));
+                    let wrong = has.chain(lacking.iter().map(|n| format!("{} lacks {n}", locale.id))).collect();
+                    let message = format!("{key:?} in {} {}", locale.id, why.join(", and "));
+                    self.add(checked, m, PLACEHOLDER_MISMATCH, key, wrong, message);
                 }
             }
         }
     }
 
-    fn missing(&self, findings: &mut Vec<Finding>) {
+    fn missing(&self, checked: &mut Checked) {
         for (key, m) in &self.source.messages {
             // `other` stands in for each other form, and which of those a language has differs.
             if self.plural(key).is_some_and(|(_, category)| category != "other") {
@@ -234,17 +294,16 @@ impl Catalog {
             }
             let lack: Vec<&str> = self.rest.iter().filter(|l| !self.gives(l, key)).map(|l| l.id.as_str()).collect();
             if !lack.is_empty() {
-                findings.push(m.finding(MISSING_KEY, format!("{key:?} has no message in {}", lack.join(", "))));
+                let wrong = lack.iter().map(|id| format!("none in {id}")).collect();
+                self.add(checked, m, MISSING_KEY, key, wrong, format!("{key:?} has no message in {}", lack.join(", ")));
             }
         }
         for locale in &self.rest {
             for (key, m) in &locale.messages {
                 if !self.source.messages.contains_key(key) && self.plural(key).is_none() {
                     let source = &self.source.id;
-                    findings.push(m.finding(
-                        MISSING_KEY,
-                        format!("{key:?} has a message in {} and none in {source}, the source: no code can use it", locale.id),
-                    ));
+                    let message = format!("{key:?} has a message in {} and none in {source}, the source: no code can use it", locale.id);
+                    self.add(checked, m, MISSING_KEY, key, vec![format!("only in {}", locale.id)], message);
                 }
             }
         }
@@ -261,7 +320,7 @@ impl Catalog {
         found
     }
 
-    fn unused(&self, named: &Named, findings: &mut Vec<Finding>) {
+    fn unused(&self, named: &Named, checked: &mut Checked) {
         for (key, m) in &self.source.messages {
             let used = match self.plural(key) {
                 // The forms of a plural are one message to the code. Said once, at `other`.
@@ -271,15 +330,9 @@ impl Catalog {
             };
             if !used {
                 let key = self.plural(key).map_or(key.as_str(), |(base, _)| base);
-                findings.push(m.finding(UNUSED_KEY, format!("no string in the code names {key:?}")));
+                self.add(checked, m, UNUSED_KEY, key, vec!["unused".into()], format!("no string in the code names {key:?}"));
             }
         }
-    }
-}
-
-impl Message {
-    fn finding(&self, rule: &'static str, message: String) -> Finding {
-        Finding { rule, file: self.file.clone(), line: self.line, column: self.column, message }
     }
 }
 
@@ -378,7 +431,25 @@ mod tests {
 
     fn checked(source: Locale, rest: Vec<Locale>, code: &str) -> Checked {
         let tree = read_files(vec![(PathBuf::from("src/lib.rs"), code.to_string())], &Names::default()).expect("it parses");
-        check(&[Catalog { source, rest }], &tree).expect("it is Rust")
+        check(&[Catalog { manifest: "locales.json".into(), source, rest }], Some(&tree)).expect("it is Rust")
+    }
+
+    /// One of two missing messages added: the finding has other words, and nothing new is wrong.
+    #[test]
+    fn a_finding_that_got_smaller_is_not_new() {
+        let catalog = |de: &[(&str, &str)], fr: &[(&str, &str)]| {
+            let source = locale("en", &[("a", "{{n}} {{m}}"), ("b", "B")]);
+            checked(source, vec![locale("de", de), locale("fr", fr)], "")
+        };
+        let was = catalog(&[("a", "x")], &[("a", "{{n}} {{m}}")]);
+        let new = |mut now: Checked| {
+            now.keep_new(&was);
+            assert_eq!(now.findings.len(), now.facts.len());
+            now.findings.into_iter().map(|f| f.message).collect::<Vec<_>>()
+        };
+        assert_eq!(new(catalog(&[("a", "{{n}}"), ("b", "B")], &[("a", "{{n}} {{m}}")])), Vec::<String>::new());
+        assert_eq!(new(catalog(&[("a", "x"), ("b", "B")], &[("b", "B")])), ["\"a\" has no message in fr"]);
+        assert_eq!(new(catalog(&[("a", "{{o}}")], &[("a", "{{n}} {{m}}")])).len(), 1);
     }
 
     /// The findings of one rule, `file:line message`.
