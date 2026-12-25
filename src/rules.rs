@@ -40,7 +40,7 @@ pub(crate) struct Checked {
     pub(crate) findings: Vec<Finding>,
     /// Findings a comment with a reason silenced.
     pub(crate) silenced: usize,
-    /// Text with no letter in it, `"{} · {}"`, or none but hex digits of colours: `"#AABBCC, #112233"`.
+    /// Text with no letter in it, `"{} · {}"`, or none but hex digits of colors: `"#AABBCC, #112233"`.
     pub(crate) no_letter: usize,
     /// Text that is one word written as code: `user_id`, `serde::Value`, `https://…`, `iPhone`.
     pub(crate) identifiers: usize,
@@ -56,7 +56,7 @@ pub(crate) fn check(tree: &Tree, listing: &Listing) -> Checked {
     for l in &listing.literals {
         let Role::Text { template } = l.role else { continue };
         let words = outside_placeholders(&l.value, template);
-        if !words.chars().any(char::is_alphabetic) || hex_colours(&l.value) {
+        if !words.chars().any(char::is_alphabetic) || hex_colors(&l.value) {
             checked.no_letter += 1;
         } else if identifier(&words) {
             checked.identifiers += 1;
@@ -191,11 +191,11 @@ fn identifier(text: &str) -> bool {
     camel || text.contains('_') || text.contains("::") || text.contains("://")
 }
 
-/// Only hex colours, separated by commas and spaces: `#fff`, `#AABBCC, #112233`. They read the same in every language.
-fn hex_colours(text: &str) -> bool {
-    let mut colours = text.split([',', ' ']).filter(|c| !c.is_empty()).peekable();
-    colours.peek().is_some()
-        && colours.all(|c| {
+/// Only hex colors, separated by commas and spaces: `#fff`, `#AABBCC, #112233`. They read the same in every language.
+fn hex_colors(text: &str) -> bool {
+    let mut colors = text.split([',', ' ']).filter(|c| !c.is_empty()).peekable();
+    colors.peek().is_some()
+        && colors.all(|c| {
             c.strip_prefix('#').is_some_and(|hex| matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()))
         })
 }
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_colours_are_counted_with_text_without_a_letter() {
+    fn hex_colors_are_counted_with_text_without_a_letter() {
         let (_, c) = checked(&view(concat!(
             "row().child(row().label(\"Accent\").placeholder(\"#AABBCC, #112233\", s.faint))\n",
             ".child(row().label(\"Border\").placeholder(\"#fff\", s.faint))\n",
@@ -262,12 +262,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hex_colour_has_a_sign_and_3_4_6_or_8_hex_digits() {
-        for colours in ["#AABBCC, #112233", "#fff", "#fffa", "#AABBCC80", "#abc #DEF", " #aAbBcC,#123 "] {
-            assert!(hex_colours(colours), "{colours}");
+    fn a_hex_color_has_a_sign_and_3_4_6_or_8_hex_digits() {
+        for colors in ["#AABBCC, #112233", "#fff", "#fffa", "#AABBCC80", "#abc #DEF", " #aAbBcC,#123 "] {
+            assert!(hex_colors(colors), "{colors}");
         }
         for text in ["#Accent", "Use #AABBCC", "#AABBCC or #112233", "AABBCC", "#ab", "#abcde", "#abcdefa", "#ggg", "#é1", "#", ", ", ""] {
-            assert!(!hex_colours(text), "{text}");
+            assert!(!hex_colors(text), "{text}");
         }
     }
 

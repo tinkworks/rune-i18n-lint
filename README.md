@@ -38,7 +38,7 @@ What `untranslated-text` passes over, each counted in the summary:
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
   (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
-- a literal made only of hex colours, `#` and 3, 4, 6 or 8 hex digits, separated by commas and spaces: `"#fff"`,
+- a literal made only of hex colors, `#` and 3, 4, 6 or 8 hex digits, separated by commas and spaces: `"#fff"`,
   `"#AABBCC, #112233"`. It is counted with those without a letter;
 - a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
   macro other than `format!`, `format_args!`, `concat!` and one that names a message (`tr!("save")`), a closure.
