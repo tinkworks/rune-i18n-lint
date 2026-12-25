@@ -556,3 +556,117 @@ fn base_reports_what_is_new_in_a_catalog() {
     let missing = |at: &str, key: &str| format!("app/{at}: missing-key: \"{key}\" has no message in de\n");
     assert_eq!((code, out), (Some(1), missing("i18n/ui/en.json:3:1", "a") + &missing("more/ui/en.json:1:2", "m")), "{err}");
 }
+
+const TOOLBAR: &str =
+    "use rune::{El, row, text};\n\npub fn toolbar() -> El {\n    row().child(text(\"Add\")).child(text(\"Clear done\"))\n}\n";
+const FOOTER: &str = "use rune::{El, text};\n\npub fn footer() -> El { text(\"3 left\") }\n";
+
+/// The app of the baseline tests: two old findings in `src/toolbar.rs`, one in `src/footer.rs`, and their baseline.
+fn app_with_baseline(name: &str) -> Repo {
+    let repo = Repo(empty_dir(name));
+    let baseline = "{ \"src/footer.rs\": 1, \"src/toolbar.rs\": 2 }";
+    repo.write(&[("app/src/toolbar.rs", TOOLBAR), ("app/src/footer.rs", FOOTER), ("b.json", baseline)]);
+    repo
+}
+
+#[test]
+fn a_baseline_accepts_old_findings_and_fails_a_file_with_more() {
+    let repo = app_with_baseline("baseline");
+    let check = || repo.lint(&["app", "--baseline", "b.json"]);
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("3 findings, ") && err.contains("b.json: 3 findings within the baseline, 0 new"), "{err}");
+
+    // One that moved in its file.
+    let moved = TOOLBAR.replace(".child(text(\"Clear done\"))", "") + "fn clear() -> El { text(\"Clear done\") }\n";
+    repo.write(&[("app/src/toolbar.rs", &moved)]);
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+
+    repo.write(&[("app/src/footer.rs", &(FOOTER.to_string() + "fn undo() -> El { text(\"Undo\") }\n"))]);
+    let (code, out, err) = check();
+    assert_eq!((code, out), (Some(1), finding("footer.rs:3:30", "3 left") + &finding("footer.rs:4:24", "Undo")), "{err}");
+    assert!(err.contains("src/footer.rs: 2 over the baseline of 1\n"), "{err}");
+    assert!(err.contains("3 findings within the baseline, 1 new"), "{err}");
+}
+
+#[test]
+fn a_file_under_its_baseline_passes_unless_it_is_strict() {
+    let repo = app_with_baseline("baseline-under");
+    repo.write(&[("app/src/toolbar.rs", &TOOLBAR.replace(".child(text(\"Clear done\"))", ""))]);
+    let said = "src/toolbar.rs: 1 under the baseline of 2: lower it\n";
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains(said), "{err}");
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json", "--strict-baseline"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains(said), "{err}");
+}
+
+#[test]
+fn a_written_baseline_is_sorted_and_accepts_the_code_as_it_is() {
+    let repo = app_with_baseline("baseline-write");
+    repo.write(&[("app/src/clean.rs", "use rune::{El, text};\nfn v() -> El { text(\"→\") }\n")]);
+    let (code, out, err) = repo.lint(&["app", "--write-baseline", "new.json"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("new.json: 3 untranslated-text findings in 2 files"), "{err}");
+    let written = std::fs::read_to_string(repo.0.join("new.json")).expect("read");
+    assert_eq!(written, "{\n  \"src/footer.rs\": 1,\n  \"src/toolbar.rs\": 2\n}\n");
+    let (code, _, err) = repo.lint(&["app", "--baseline", "new.json", "--strict-baseline"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A baseline counts `untranslated-text` alone: what another rule finds is neither accepted nor hidden.
+#[test]
+fn a_baseline_does_not_accept_other_rules() {
+    let repo = app_with_baseline("baseline-rules");
+    let plural = "use rune::{El, text};\nfn v(n: u32) -> El { text(if n == 1 { \"item\" } else { \"items\" }) }\n";
+    repo.write(&[("app/src/plural.rs", plural)]);
+    let (code, _, err) = repo.lint(&["app", "--write-baseline", "b.json"]);
+    assert!(code == Some(0) && err.contains("1 findings of other rules aren't in it"), "{err}");
+    let (code, out, err) = repo.lint(&["app", "--baseline", "b.json"]);
+    assert!(code == Some(1) && out.lines().count() == 1 && out.contains(": hand-plural: "), "{out}{err}");
+    assert!(err.contains("5 findings within the baseline, 1 new"), "{err}");
+}
+
+/// The path is from the config's directory. `--baseline` goes before it, and `--base` and the lists don't read it.
+#[test]
+fn a_config_names_the_baseline() {
+    let repo = app_with_baseline("baseline-config");
+    repo.write(&[("ci/lint.toml", "baseline = \"old.json\"\n"), ("ci/old.json", "{ \"src/footer.rs\": 1, \"src/toolbar.rs\": 3 }")]);
+    let lint = |more: &[&str]| repo.lint(&[&["app", "--config", "ci/lint.toml"], more].concat());
+    let (code, _, err) = lint(&[]);
+    assert!(code == Some(0) && err.contains("src/toolbar.rs: 2 under the baseline of 3"), "{err}");
+    let (code, _, err) = lint(&["--strict-baseline"]);
+    assert_eq!(code, Some(1), "{err}");
+    let (code, _, err) = lint(&["--strict-baseline", "--baseline", "b.json"]);
+    assert_eq!(code, Some(0), "{err}");
+    std::fs::remove_file(repo.0.join("ci/old.json")).expect("remove");
+    let (code, _, err) = lint(&["--strings"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = lint(&["--write-baseline", "ci/old.json"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn a_baseline_without_an_answer_says_why() {
+    let repo = app_with_baseline("baseline-wrong");
+    repo.write(&[("bad.json", "{\n  \"src/a.rs\": \"2\"\n}")]);
+    for (args, why) in [
+        (&["app", "--baseline", "gone.json"][..], "gone.json: "),
+        (&["app", "--baseline", "bad.json"], "bad.json:2:3: \"src/a.rs\" needs a count"),
+        (&["app", "--strict-baseline"], "--strict-baseline: no baseline"),
+        (&["app/src/footer.rs", "--baseline", "b.json"], "a baseline has the paths under a directory"),
+        (&["app", "--write-baseline", "gone/b.json"], "gone/b.json: "),
+    ] {
+        let (code, out, err) = repo.lint(args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains(why) && err.contains("nothing was checked"), "{args:?}: {err}");
+    }
+    let (code, _, err) = repo.lint(&["app", "--baseline", "b.json", "--base", "HEAD"]);
+    assert!(code == Some(2) && err.contains("cannot be used with"), "{err}");
+    // Nothing checked is nothing to store.
+    repo.write(&[("empty/a.txt", "")]);
+    let (code, _, err) = repo.lint(&["empty", "--write-baseline", "none.json"]);
+    assert!(code == Some(2) && !repo.0.join("none.json").exists(), "{err}");
+}

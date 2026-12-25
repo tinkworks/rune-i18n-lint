@@ -1,5 +1,6 @@
 //! Finds translation mistakes in Rune views from their source, without building the app.
 
+mod baseline;
 mod catalogs;
 mod change;
 mod comments;
@@ -19,6 +20,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use rune_a11y_lint::{Tree, read};
 
+use crate::baseline::{Baseline, Compared};
 use crate::change::{Change, Site};
 use crate::config::Words;
 use crate::roles::Role;
@@ -50,9 +52,20 @@ struct Cli {
     #[arg(long, value_name = "REV", conflicts_with_all = ["strings", "not_read"])]
     base: Option<String>,
     /// A TOML file that names the text builders, instead of Rune's: `builders = ["text"]`, `methods = ["label"]`, and the
-    /// lookups of the app's own catalog: `lookups = [{ method = "text", key = 0, from = "k::*" }]`
+    /// lookups of the app's own catalog: `lookups = [{ method = "text", key = 0, from = "k::*" }]`. `baseline = "FILE"` is
+    /// --baseline, from the directory of this file
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Accept the old untranslated texts that FILE counts for each file: fail only for a file with more of them than its
+    /// entry. The other rules fail as without it
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["strings", "not_read", "base", "write_baseline"])]
+    baseline: Option<PathBuf>,
+    /// Fail too for a file with fewer untranslated texts than its entry in the baseline
+    #[arg(long, conflicts_with_all = ["strings", "not_read", "base", "write_baseline"])]
+    strict_baseline: bool,
+    /// Write the baseline of the code as it is to FILE, instead of reporting findings
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["strings", "not_read", "base"])]
+    write_baseline: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -71,14 +84,20 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     if let Some(rev) = &cli.base {
         return added(cli, words, rev);
     }
+    let stored = stored(cli, words)?;
     let tree = read(&cli.root, &words.names()).map_err(|why| why.to_string())?;
     let listing = strings::list(&tree, words);
     if listing.calls == 0 {
         return Err(format!("{}: no text builder outside tests in {} files", cli.root.display(), tree.files.len()));
     }
     let checked = if cli.strings || cli.not_read { None } else { Some(check(&cli.root, &tree, &listing)?) };
+    if let (Some(path), Some(checked)) = (&cli.write_baseline, &checked) {
+        return write_baseline(&cli.root, path, &tree, checked);
+    }
+    let compared = checked.as_ref().zip(stored).map(|(c, (path, stored))| (path, stored.compare(&Baseline::of(&cli.root, &c.findings))));
+    let fails = |f: &&Finding| compared.as_ref().is_none_or(|(_, c)| c.fails(&cli.root, f));
     let out = match &checked {
-        Some(checked) => findings(checked),
+        Some(checked) => findings(checked.findings.iter().filter(fails)),
         None if cli.not_read => not_read(&tree, &listing),
         None => literals(&tree, &listing),
     };
@@ -88,7 +107,11 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     unread(&tree);
     if let Some(checked) = &checked {
         summary(&tree, words, &listing, checked, false);
-        return Ok(if checked.findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(FOUND) });
+        let lower = compared.is_some_and(|(path, compared)| {
+            beside(path, &compared, checked.findings.len());
+            cli.strict_baseline && !compared.under.is_empty()
+        });
+        return Ok(if out.is_empty() && !lower { ExitCode::SUCCESS } else { ExitCode::from(FOUND) });
     }
     eprintln!(
         "{} string literals from {} text builder calls in {} files; {} arguments not read, {} of them in part; \
@@ -103,6 +126,45 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     );
     looked_up(words, &listing);
     Ok(ExitCode::SUCCESS)
+}
+
+/// The baseline to compare with, and its file: `--baseline`'s, or the `--config` file's. None when nothing is compared.
+fn stored<'c>(cli: &'c Cli, words: &'c Words) -> Result<Option<(&'c Path, Baseline)>, String> {
+    if cli.strings || cli.not_read {
+        return Ok(None);
+    }
+    let path = cli.baseline.as_deref().or(words.baseline.as_deref()).filter(|_| cli.write_baseline.is_none());
+    if cli.strict_baseline && path.is_none() {
+        return Err("--strict-baseline: no baseline: name one with --baseline FILE, or with `baseline` in the --config file".into());
+    }
+    if (path.is_some() || cli.write_baseline.is_some()) && cli.root.is_file() {
+        return Err(format!("{}: a baseline has the paths under a directory, and this is one file", cli.root.display()));
+    }
+    path.map(|path| Baseline::read(path).map(|b| (path, b))).transpose()
+}
+
+/// `--write-baseline`: stores how many untranslated texts each file has.
+fn write_baseline(root: &Path, path: &Path, tree: &Tree, checked: &AllChecked) -> Result<ExitCode, String> {
+    let now = Baseline::of(root, &checked.findings);
+    std::fs::write(path, now.json()).map_err(|e| format!("{}: {e}", path.display()))?;
+    unread(tree);
+    eprintln!("{}: {} {} findings in {} files", path.display(), now.findings(), rules::UNTRANSLATED_TEXT, now.files());
+    let others = checked.findings.len() - now.findings();
+    if others > 0 {
+        eprintln!("{others} findings of other rules aren't in it: a baseline doesn't accept them");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Says which files aren't as the baseline has them, and how many of the `all` findings are new.
+fn beside(path: &Path, compared: &Compared, all: usize) {
+    for d in &compared.over {
+        eprintln!("{}: {} over the baseline of {}", d.file, d.count, d.entry);
+    }
+    for d in &compared.under {
+        eprintln!("{}: {} under the baseline of {}: lower it", d.file, d.count, d.entry);
+    }
+    eprintln!("{}: {} findings within the baseline, {} new", path.display(), compared.within, all - compared.within);
 }
 
 /// `--base`: the findings in the files and catalogs the change touches that weren't there before it.
@@ -137,7 +199,7 @@ fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
         catalogs.keep_new(&catalogs::check(&was.catalogs, None)?);
     }
     let checked = AllChecked::of(text, catalogs, found);
-    if !print(&findings(&checked)) {
+    if !print(&findings(&checked.findings)) {
         return Ok(ExitCode::from(NO_ANSWER));
     }
     unread(&tree);
@@ -206,9 +268,9 @@ fn check(root: &Path, tree: &Tree, listing: &Listing) -> Result<AllChecked, Stri
 }
 
 /// `src/ui.rs:12:20: untranslated-text: "Save" given to .label() is written in the code, not taken from a catalog`
-fn findings(checked: &AllChecked) -> String {
+fn findings<'f>(found: impl IntoIterator<Item = &'f Finding>) -> String {
     let mut out = String::new();
-    for f in &checked.findings {
+    for f in found {
         out.push_str(&format!("{}:{}:{}: {}: {}\n", f.file.display(), f.line, f.column, f.rule, f.message));
     }
     out

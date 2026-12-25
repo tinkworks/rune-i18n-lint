@@ -1,7 +1,7 @@
 //! Which functions and methods take text a person reads: Rune's, or those a `--config` file names. And the lookups of the
-//! app's own catalog, which only that file names.
+//! app's own catalog and its baseline, which only that file names.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune_a11y_lint::Names;
 use toml::Spanned;
@@ -23,12 +23,14 @@ pub(crate) struct Words {
     pub(crate) methods: Vec<String>,
     /// Of the app's own catalog: `c.text(k::SAVE)`.
     pub(crate) lookups: Vec<Lookup>,
+    /// The file [`crate::baseline`] reads, when `--baseline` names none.
+    pub(crate) baseline: Option<PathBuf>,
 }
 
 impl Default for Words {
     fn default() -> Self {
         let list = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect();
-        Words { builders: list(BUILDERS), methods: list(METHODS), lookups: Vec::new() }
+        Words { builders: list(BUILDERS), methods: list(METHODS), lookups: Vec::new(), baseline: None }
     }
 }
 
@@ -36,7 +38,10 @@ impl Words {
     /// What the file at `path` names. The error says where and why, with the path.
     pub(crate) fn read(path: &Path) -> Result<Words, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Words::parse(&text).map_err(|(at, why)| format!("{}:{}: {why}", path.display(), line(&text, at)))
+        let mut words = Words::parse(&text).map_err(|(at, why)| format!("{}:{}: {why}", path.display(), line(&text, at)))?;
+        // From the file that names it, wherever the command is run.
+        words.baseline = words.baseline.map(|b| path.parent().map_or_else(|| b.clone(), |dir| dir.join(&b)));
+        Ok(words)
     }
 
     /// A list the file has replaces Rune's; one it leaves out stays Rune's. The error has the byte it is at.
@@ -51,8 +56,14 @@ impl Words {
                     words.lookups = lookups(value)?;
                     continue;
                 }
+                "baseline" => {
+                    let file = value.get_ref().as_str().filter(|f| !f.is_empty());
+                    let why = "isn't the path of a file, such as `\"i18n-baseline.json\"`";
+                    words.baseline = Some(file.ok_or_else(|| (value.span().start, why.to_string()))?.into());
+                    continue;
+                }
                 other => {
-                    let why = format!("`{other}` isn't known: the names are `builders`, `methods` and `lookups`");
+                    let why = format!("`{other}` isn't known: the names are `builders`, `methods`, `lookups` and `baseline`");
                     return Err((name.span().start, why));
                 }
             };
@@ -188,6 +199,8 @@ mod tests {
             ("methods = [1]", 1, "isn't the name"),
             ("methods = []\nbuilders = []", 1, "names no text builder"),
             ("\n\nmethods = [", 3, ""),
+            ("\nbaseline = 1", 2, "isn't the path"),
+            ("baseline = \"\"", 1, "isn't the path"),
             ("lookups = \"text\"", 1, "isn't a list of lookups"),
             ("lookups = [\n\"text\"]", 2, "isn't a lookup"),
             ("[[lookups]]\nkey = 0", 1, "needs a `method`"),
