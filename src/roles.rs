@@ -6,6 +6,7 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, Lit, Stmt, Token};
 
+use crate::lookups::{self, Lookup};
 use crate::macros::Macros;
 
 /// What a string literal is to the text it is in.
@@ -14,7 +15,8 @@ pub(crate) enum Role {
     /// The text a person reads, or a part of it. `template` when it is the first argument of `format!`, whose `{name}`
     /// isn't text.
     Text { template: bool },
-    /// A message's name in the catalog: `Key::named(KEYS, "save")`, or `t!("save")` when the app's `t!` does that.
+    /// A message's name in the catalog: `Key::named(KEYS, "save")`, or `t!("save")` when the app's `t!` does that, or
+    /// `c.text("save")` when the `--config` file names that lookup.
     Key,
     /// It decides which text: a pattern, a condition.
     Decides,
@@ -42,14 +44,14 @@ pub(crate) const FORMAT: &[&str] = &["format", "format_args"];
 pub(crate) const CONCAT: &[&str] = &["concat"];
 
 /// The role of every string literal in `argument`, by its first byte in the source it was parsed from. `macros` are the
-/// app's.
-pub(crate) fn of(argument: &Expr, macros: &Macros) -> Vec<(usize, Role)> {
-    let mut roles = Roles(Vec::new(), macros);
+/// app's, `lookups` those of its own catalog.
+pub(crate) fn of(argument: &Expr, macros: &Macros, lookups: &[Lookup]) -> Vec<(usize, Role)> {
+    let mut roles = Roles(Vec::new(), macros, lookups);
     roles.value(argument);
     roles.0
 }
 
-struct Roles<'m>(Vec<(usize, Role)>, &'m Macros);
+struct Roles<'m>(Vec<(usize, Role)>, &'m Macros, &'m [Lookup]);
 
 impl Roles<'_> {
     /// `e` is the text, or a part of it.
@@ -95,9 +97,13 @@ impl Roles<'_> {
                     let role = Role::not_followed(format!("given to `.{name}()`"));
                     self.all(&m.receiver, &role);
                     m.args.iter().for_each(|a| self.all(a, &role));
+                    self.lookup(e);
                 }
             }
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => {
+                self.call(c);
+                self.lookup(e);
+            }
             Expr::Macro(m) => self.mac(&m.mac),
             _ => self.all(e, &Role::not_followed("in code that isn't followed")),
         }
@@ -156,6 +162,13 @@ impl Roles<'_> {
         let keys = self.1.keys(m);
         for (_, role) in self.0.iter_mut().skip(before).filter(|(at, _)| keys.contains(at)) {
             *role = Role::Key;
+        }
+    }
+
+    /// The literal that `e`, whose literals have their roles, looks up in the app's own catalog is a key.
+    fn lookup(&mut self, e: &Expr) {
+        if let Some(key) = lookups::literal_key(e, self.2) {
+            self.0.iter_mut().filter(|(at, _)| *at == key).for_each(|(_, role)| *role = Role::Key);
         }
     }
 
@@ -222,6 +235,11 @@ impl<'ast> Visit<'ast> for All<'_, '_> {
         self.roles.0.push((s.span().byte_range().start, self.role.clone()));
     }
 
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        visit::visit_expr(self, e);
+        self.roles.lookup(e);
+    }
+
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
         let path = path(c);
         if NAMED.iter().any(|n| ends_with(&path, n)) {
@@ -243,7 +261,11 @@ mod tests {
 
     /// Each literal of `source`, which has no `\"` in one, with its role.
     fn roles(source: &str) -> Vec<(String, Role)> {
-        let found = of(&syn::parse_str(source).expect("it parses"), &Macros::default());
+        roles_with(source, &[])
+    }
+
+    fn roles_with(source: &str, lookups: &[Lookup]) -> Vec<(String, Role)> {
+        let found = of(&syn::parse_str(source).expect("it parses"), &Macros::default(), lookups);
         found.into_iter().map(|(at, role)| (source[at + 1..].split('"').next().unwrap_or_default().to_string(), role)).collect()
     }
 
@@ -293,6 +315,19 @@ mod tests {
     fn a_key_is_what_rune_i18n_names_a_message_with() {
         assert_eq!(roles(r#"i18n.text(Key::named(KEYS, "inbox.title"))"#), [("inbox.title".into(), Role::Key)]);
         assert_eq!(roles(r#"i.plural(rune_i18n::PluralKey::named(PLURALS, "items"), n)"#), [("items".into(), Role::Key)]);
+    }
+
+    #[test]
+    fn a_literal_given_to_a_lookup_is_a_key_wherever_the_call_stands() {
+        let lookups = [Lookup { call: lookups::Call::Method("msg".into()), key: 0, from: None }];
+        let given = || Role::not_followed("given to `.msg()`");
+        assert_eq!(roles_with(r#"c.msg("a.b", "Bob")"#, &lookups), [("a.b".into(), Role::Key), ("Bob".into(), given())]);
+        assert_eq!(
+            roles_with(r#"format!("{} {}", c.msg("a.b"), c.msg("c.d").unwrap_or("Else"))"#, &lookups),
+            [("{} {}".into(), Role::Text { template: true }), ("a.b".into(), Role::Key), ("c.d".into(), Role::Key), ("Else".into(), TEXT)]
+        );
+        assert_eq!(roles_with(r#"t(&c.msg("a.b".into()))"#, &lookups), [("a.b".into(), Role::Key)]);
+        assert_eq!(roles(r#"c.msg("a.b")"#), [("a.b".into(), given())]);
     }
 
     #[test]
