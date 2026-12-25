@@ -692,3 +692,95 @@ fn a_baseline_without_an_answer_says_why() {
     let (code, _, err) = repo.lint(&["empty", "--write-baseline", "none.json"]);
     assert!(code == Some(2) && !repo.0.join("none.json").exists(), "{err}");
 }
+
+/// A gallery and a debug panel are never shipped: only `"Photos"` is text a user of the app sees.
+#[test]
+fn excluded_files_are_not_read_and_are_counted() {
+    let args = ["tests/fixtures/never_shipped", "--config", "tests/fixtures/never_shipped.toml"];
+    let photos = "tests/fixtures/never_shipped/src/lib.rs:9:29: untranslated-text: \"Photos\" given to text() is written in the code, not taken from a catalog\n";
+    let out = run(&args);
+    assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), photos), "{}", stderr(&out));
+    let why = stderr(&out);
+    assert!(why.contains("in 1 files\n") && why.contains("2 files excluded, by the globs that --config names\n"), "{why}");
+    let out = run(&[&args[..], &["--strings"]].concat());
+    assert_eq!((out.status.code(), stdout(&out).lines().count()), (Some(0), 1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("2 files excluded"), "{}", stderr(&out));
+    // Without the config, all four.
+    assert_eq!(stdout(&run(&args[..1])).lines().count(), 4);
+    // A file that is asked for is read.
+    let out = run(&["tests/fixtures/never_shipped/src/debug_panel.rs", args[1], args[2]]);
+    assert_eq!((out.status.code(), stdout(&out).lines().count()), (Some(1), 1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`exclude` leaves nothing out here"), "{}", stderr(&out));
+}
+
+/// The gallery of `never_shipped`, with a mark for the whole file.
+#[test]
+fn a_mark_for_a_file_silences_each_text_in_it() {
+    let gallery = include_str!("fixtures/never_shipped/src/gallery/mod.rs");
+    let repo = Repo(empty_dir("file-mark"));
+    let lib = include_str!("fixtures/never_shipped/src/lib.rs");
+    for marked in [
+        format!("//! i18n-ok(untranslated-text): a development gallery, never translated\n{gallery}"),
+        gallery.replace("use rune", "// i18n-ok-file(untranslated-text): a development gallery, never translated\nuse rune"),
+    ] {
+        repo.write(&[("app/src/lib.rs", lib), ("app/src/gallery/mod.rs", &marked)]);
+        let (code, out, err) = repo.lint(&["app"]);
+        assert_eq!((code, out), (Some(1), finding("lib.rs:9:29", "Photos")), "{err}");
+        assert!(err.starts_with("1 findings, 2 silenced, "), "{err}");
+    }
+}
+
+/// Files that a glob matches may not parse, and a broken one that none matches is named with the root.
+#[test]
+fn an_excluded_file_is_not_parsed_and_a_glob_that_matches_nothing_is_a_finding() {
+    let repo = Repo(empty_dir("exclude"));
+    let ok = view("        .child(text(\"→\"))");
+    let manifest = r#"{ "layers": ["ui"], "locales": [{ "id": "en" }] }"#;
+    repo.write(&[
+        ("app/src/ui.rs", &ok),
+        ("app/examples/a/demo.rs", "fn {"),
+        ("app/examples/i18n/locales.json", manifest),
+        ("lint.toml", "exclude = [\n  \"examples/**\",\n  \"src/old/**\",\n]\n"),
+    ]);
+    let lint = || repo.lint(&["app", "--config", "lint.toml"]);
+    let (code, out, err) = lint();
+    let unmatched = "lint.toml:3:3: exclude: \"src/old/**\" matches no .rs file and no catalog under app: correct or remove it\n";
+    assert_eq!((code, out.as_str()), (Some(1), unmatched), "{err}");
+    // The catalog there has no message, which is no answer when it is read.
+    assert!(err.contains("2 files excluded") && err.contains("no catalog"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\"examples/**\"]")]);
+    let (code, out, err) = lint();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+
+    repo.write(&[("app/src/broken.rs", "fn {")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("app/src/broken.rs:1:") && !err.contains("demo.rs"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\"**\"]")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("app: every .rs file is excluded"), "{err}");
+    repo.write(&[("lint.toml", "exclude = [\n\"examples/\"]")]);
+    let (code, _, err) = lint();
+    assert!(code == Some(2) && err.contains("lint.toml:2: \"examples/\" names no file"), "{err}");
+}
+
+#[test]
+fn base_leaves_excluded_files_out_on_both_sides() {
+    let old = view("        .child(text(\"Old\"))");
+    let config = "exclude = [\"src/gallery/**\", \"gone/**\"]";
+    let repo = Repo::new("base-exclude", &[("app/src/ui.rs", &old), ("app/src/gallery/a.rs", &old), ("lint.toml", config)]);
+    let since = || repo.lint(&["app", "--base", "HEAD", "--config", "lint.toml"]);
+    repo.write(&[("app/src/gallery/a.rs", &view("        .child(text(\"New\"))")), ("app/src/gallery/b.rs", "fn {")]);
+    let (code, out, err) = since();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("no catalog there that isn't excluded changed since") && err.contains("2 files excluded"), "{err}");
+
+    // Text that leaves the gallery is new: it wasn't checked there.
+    repo.write(&[("app/src/moved.rs", &old)]);
+    let (code, out, err) = since();
+    assert_eq!((code, out), (Some(1), finding("moved.rs:4:21", "Old")), "{err}");
+    assert!(err.contains("2 files excluded") && err.contains("not checked with --base: whether each glob"), "{err}");
+
+    repo.write(&[("lint.toml", "exclude = [\"**\"]")]);
+    let (code, _, err) = since();
+    assert!(code == Some(2) && err.contains("app: every .rs file is excluded"), "{err}");
+}

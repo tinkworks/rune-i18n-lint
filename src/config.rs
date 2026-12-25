@@ -1,5 +1,5 @@
 //! Which functions and methods take text a person reads: Rune's, or those a `--config` file names. And the lookups of the
-//! app's own catalog and its baseline, which only that file names.
+//! app's own catalog, its baseline and the files to leave out, which only that file names.
 
 use std::path::{Path, PathBuf};
 
@@ -7,6 +7,7 @@ use rune_a11y_lint::Names;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
+use crate::files::Glob;
 use crate::lookups::{Call, Lookup};
 
 /// Rune's builder whose argument is text a person reads.
@@ -25,12 +26,14 @@ pub(crate) struct Words {
     pub(crate) lookups: Vec<Lookup>,
     /// The file [`crate::baseline`] reads, when `--baseline` names none.
     pub(crate) baseline: Option<PathBuf>,
+    /// The files that aren't read, by their paths under the root.
+    pub(crate) exclude: Vec<Glob>,
 }
 
 impl Default for Words {
     fn default() -> Self {
         let list = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect();
-        Words { builders: list(BUILDERS), methods: list(METHODS), lookups: Vec::new(), baseline: None }
+        Words { builders: list(BUILDERS), methods: list(METHODS), lookups: Vec::new(), baseline: None, exclude: Vec::new() }
     }
 }
 
@@ -62,8 +65,13 @@ impl Words {
                     words.baseline = Some(file.ok_or_else(|| (value.span().start, why.to_string()))?.into());
                     continue;
                 }
+                "exclude" => {
+                    words.exclude = globs(text, value)?;
+                    continue;
+                }
                 other => {
-                    let why = format!("`{other}` isn't known: the names are `builders`, `methods`, `lookups` and `baseline`");
+                    let known = "`builders`, `methods`, `lookups`, `baseline` and `exclude`";
+                    let why = format!("`{other}` isn't known: the names are {known}");
                     return Err((name.span().start, why));
                 }
             };
@@ -102,6 +110,18 @@ fn names(value: &Spanned<DeValue<'_>>) -> Result<Vec<String>, (usize, String)> {
         _ => Err((v.span().start, "isn't the name of a function or method, such as `\"label\"`".to_string())),
     };
     list.iter().map(name).collect()
+}
+
+/// The globs that `value` lists, in the file `text`.
+fn globs(text: &str, value: &Spanned<DeValue<'_>>) -> Result<Vec<Glob>, (usize, String)> {
+    let why = "isn't a list of globs: `[\"src/gallery/**\"]`";
+    let list = value.get_ref().as_array().ok_or_else(|| (value.span().start, why.to_string()))?;
+    let glob = |v: &Spanned<DeValue<'_>>| {
+        let at = v.span().start;
+        let written = v.get_ref().as_str().ok_or_else(|| (at, "isn't a glob, such as `\"src/gallery/**\"`".to_string()))?;
+        Glob::parse(written, (line(text, at), column(text, at))).map_err(|why| (at, format!("{written:?} {why}")))
+    };
+    list.iter().map(glob).collect()
 }
 
 /// The lookups that `value` lists.
@@ -158,9 +178,21 @@ fn line(text: &str, at: usize) -> usize {
     text.bytes().take(at).filter(|b| *b == b'\n').count() + 1
 }
 
+/// The column of the byte `at`, in characters from 1.
+fn column(text: &str, at: usize) -> usize {
+    let before = text.get(..at).unwrap_or(text);
+    before.rsplit('\n').next().map_or(0, |line| line.chars().count()) + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glob_knows_where_it_stands() {
+        let words = Words::parse("exclude = [\n  \"é/**\", \"examples/**\",\n]").expect("it parses");
+        assert_eq!(Ok(words.exclude), ["é/**", "examples/**"].iter().zip([3, 11]).map(|(g, at)| Glob::parse(g, (2, at))).collect());
+    }
 
     #[test]
     fn a_list_replaces_runes_and_a_missing_one_does_not() {
@@ -201,6 +233,9 @@ mod tests {
             ("\n\nmethods = [", 3, ""),
             ("\nbaseline = 1", 2, "isn't the path"),
             ("baseline = \"\"", 1, "isn't the path"),
+            ("exclude = \"src/**\"", 1, "isn't a list of globs"),
+            ("exclude = [\n1]", 2, "isn't a glob"),
+            ("exclude = [\n\"examples/\"]", 2, "\"examples/\" names no file"),
             ("lookups = \"text\"", 1, "isn't a list of lookups"),
             ("lookups = [\n\"text\"]", 2, "isn't a lookup"),
             ("[[lookups]]\nkey = 0", 1, "needs a `method`"),

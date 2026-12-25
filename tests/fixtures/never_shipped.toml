@@ -1,0 +1,2 @@
+# What an app never ships, in `never_shipped`.
+exclude = ["src/gallery/**", "src/debug_panel.rs"]
