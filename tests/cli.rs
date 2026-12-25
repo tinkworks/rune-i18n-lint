@@ -156,9 +156,10 @@ fn text_written_in_the_code_is_a_finding_with_its_rule_and_place() {
         format!(
             "{at}:19:31: i18n-ok: no rule is named `untranslated-txt`: the rules are untranslated-text, glued-sentence, hand-plural, hand-format"
         ),
+        format!("{at}:21:21: untranslated-text: \"Try another word\" given to hint() {written}"),
     ];
     assert_eq!(stdout(&out), expected.map(|l| l + "\n").concat());
-    assert!(stderr(&out).contains("14 findings, 0 silenced, among 13 string literals"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("15 findings, 0 silenced, among 14 string literals"), "{}", stderr(&out));
 }
 
 /// Keys, identifiers, text without a letter, a silenced site and test code pass; what isn't followed is counted.
@@ -173,9 +174,9 @@ fn what_is_not_untranslated_text_passes_and_is_counted() {
         stderr(&out),
         definitions
             + concat!(
-                "0 findings, 1 silenced, among 14 string literals from 13 text builder calls in 1 files\n",
-                "not checked: 4 catalog keys, 1 literals that decide which text, 2 like an identifier, 5 without a letter, 1 in test code\n",
-                "not read: 2 literals given to code that isn't followed, 8 arguments (8 of them in part), 2 macros\n",
+                "0 findings, 1 silenced, among 16 string literals from 17 text builder calls in 1 files\n",
+                "not checked: 6 catalog keys, 1 literals that decide which text, 2 like an identifier, 5 without a letter, 1 in test code\n",
+                "not read: 2 literals given to code that isn't followed, 11 arguments (10 of them in part), 2 macros\n",
                 "no catalog (`locales.json`) there: no key and no translation was checked\n",
             )
     );
@@ -378,6 +379,17 @@ fn base_reports_only_the_new_finding() {
     // The whole tree has all three, and the change since now has none.
     assert_eq!(repo.lint(&["app"]).1.lines().count(), 3);
     assert_eq!(repo.since("HEAD").0, Some(0));
+}
+
+/// A file the change doesn't touch may call the helper, so `text(s)` in it isn't read.
+#[test]
+fn base_does_not_know_every_call_of_a_helper() {
+    let helper = "use rune::{El, text};\npub fn t(s: &str) -> El { text(s) }\nfn v() -> El { t(NAME) }\n";
+    let repo = Repo::new("base-helper", &[("app/src/ui.rs", &view(""))]);
+    repo.write(&[("app/src/text.rs", helper)]);
+    let (whole, base) = (repo.lint(&["app"]).2, repo.since("HEAD").2);
+    assert!(whole.contains("isn't followed, 1 arguments"), "{whole}");
+    assert!(base.contains("isn't followed, 2 arguments"), "{base}");
 }
 
 /// One text made by hand in the place of another is new: a finding says which text it is.

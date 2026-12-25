@@ -6,6 +6,7 @@ mod change;
 mod comments;
 mod config;
 mod files;
+mod helpers;
 mod json;
 mod lookups;
 mod macros;
@@ -90,7 +91,7 @@ fn run(cli: &Cli, words: &Words) -> Result<ExitCode, String> {
     let stored = stored(cli, words)?;
     let mut excluded = Excluded::by(if cli.root.is_file() { &[] } else { &words.exclude });
     let tree = excluded.read(&cli.root, &words.names())?;
-    let listing = strings::list(&tree, words);
+    let listing = strings::list(&tree, words, true);
     if listing.calls == 0 {
         let but = if excluded.files == 0 { String::new() } else { format!("; {} are excluded", excluded.files) };
         return Err(format!("{}: no text builder outside tests in {} files{but}", cli.root.display(), tree.files.len()));
@@ -192,13 +193,13 @@ fn added(cli: &Cli, words: &Words, rev: &str) -> Result<ExitCode, String> {
     }
     let names = words.names();
     let tree = change.now(&names)?;
-    let listing = strings::list(&tree, words);
+    let listing = strings::list(&tree, words, false);
     let mut text = rules::check(&tree, &listing);
     let all = text.findings.len();
     // Without a finding there is none to have been there before.
     if all > 0 {
         let was = change.was(&names)?;
-        let was = rules::check(&was, &strings::list(&was, words)).findings;
+        let was = rules::check(&was, &strings::list(&was, words, false)).findings;
         let what = |f: &Finding| format!("{}: {}", f.rule, f.message);
         let sites: Vec<Site> = text.findings.iter().map(|f| Site { what: what(f), file: f.file.clone(), line: f.line }).collect();
         let mut added = change.added(&was.iter().map(what).collect::<Vec<_>>(), &sites)?.into_iter();

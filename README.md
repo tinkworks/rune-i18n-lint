@@ -35,15 +35,15 @@ What `untranslated-text` passes over, each counted in the summary:
   call, not by how the literal looks. A literal given to a `macro_rules!` macro of the app that does nothing with it but
   give it to one of these is a key too: `t!("inbox.title")`. So is one given to a lookup that `--config` names;
 - a literal that decides which text, and isn't it: a `match` pattern, a condition, a comparison. One inside code it doesn't
-  follow (`t(if s.k == "a" { … })`) isn't counted;
+  follow (`tidy(if s.k == "a" { … })`) isn't counted;
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
   (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
 - a literal made only of hex colors, `#` and 3, 4, 6 or 8 hex digits, separated by commas and spaces: `"#fff"`,
   `"#AABBCC, #112233"`. It is counted with those without a letter;
-- a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
-  macro other than `format!`, `format_args!`, `concat!` and one that names a message (`tr!("save")`), a closure.
-  `--not-read` lists each with what it was given to;
+- a literal given to code it doesn't follow: a function or method in the argument (`text(tidy("Save"))`,
+  `names.get("save")`), a macro other than `format!`, `format_args!`, `concat!` and one that names a message
+  (`tr!("save")`), a closure. `--not-read` lists each with what it was given to;
 - a literal given to a method of the app that only shares its name with Rune's, `form.label("dark-mode", DARK_MODE)`, for a
   parameter that isn't seen to reach a text builder (see below). `--not-read` lists it too;
 - code only compiled for tests.
@@ -74,8 +74,9 @@ names and shapes, not types:
   `{}` isn't found: whether it is given a number can't be seen. For
   the same reason `{:.8}` on a string, which cuts it short, is found: silence it.
 
-None of them follows a variable or a helper: `let s = if n == 1 { "" } else { "s" };` before the builder isn't found, and
-neither is `t(format!("{:.2}", x))` when `t` is a function of the app that passes it to `text`.
+None of them follows a variable: `let s = if n == 1 { "" } else { "s" };` before the builder isn't found. What a helper is
+given is looked at too: `t(format!("{:.2}", x))`, when `t` is a function of the app that passes it to `text`, is found, but
+with `--base` only when the change touches the helper's file.
 
 A site that is right on purpose carries `// i18n-ok(<rule>): <why>` on the finding's line or in the comment lines right
 above it. Without a reason the finding stays, and says so. A silencing comment that silences nothing, or that names no
@@ -114,10 +115,25 @@ What happens to a literal:
 | in each branch of an `if` or a `match` that is the argument | listed; the argument also counts as not read in part |
 | in `format!` or another macro whose arguments are expressions | listed, with the macro's name; the argument counts as not read in part |
 | in a constant or a variable: `text(SAVE)` | not listed; the argument counts as not read (tinkworks/rune-a11y-lint#18) |
-| given to a helper that passes it to `text`: `t("Save")` | not listed; `text(s)` in the helper counts as not read (#19) |
+| given to a helper that passes it to `text`: `t("Save")` | listed, as given to `t`; see below |
 | given to the app's own `.label(id, title)` | listed; text only for a parameter that reaches a text builder there, see below |
 | in a macro whose arguments aren't expressions | not read; stderr names the macro |
 | in code only compiled for tests (`#[cfg(test)]`) | not listed; counted |
+
+A helper is a function of the app, or a closure held by a variable, that returns an element and passes a parameter to a text
+builder or to another helper, as it is or only in another type:
+
+```rust
+fn t(s: impl Into<String>) -> El { let s = s.into(); text(s).font(body()) }
+```
+
+What a call gives that parameter is then read as a text builder's argument is, and the call counts as one of a text
+builder. A parameter isn't followed when the helper changes it (`text(s.trim())`, `mut s`, `&mut String`), gives its name to
+something else, or is itself passed by name (`.map(t)`). `text(s)` in the helper counts as not read unless every call of
+the helper under the root is known and one is outside tests; one in a file that `exclude` names isn't looked for. A call may be out of sight when the helper's name is also
+called where the call can't be resolved (from `main.rs` to a helper in `lib.rs`, or through a `pub use`), is imported
+with `as`, or stands alone in a file that imports it, or everything (`*`), by a path that doesn't begin with `crate`,
+`self` or `super`. With `--base` it always counts as not read, unless the helper is a closure.
 
 A method is known by its name, whatever it is called on: `Button::new("id").label("Save")` is text. But Rune's `.label()`,
 `.help()` and `.description()` take one argument and its `.placeholder()` two. A call with more, when the app has a method of
@@ -152,7 +168,8 @@ A change that touches no `.rs` file and no catalog under the root adds nothing: 
 What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
 change doesn't touch, is taken for Rune's, and so is a method `.label(id, title)` of the app's own in such a file. A comment
 that silences the finding on such an id silences nothing in a run over the whole app, which reports the comment: an app that
-runs both can't satisfy both with one. Files that git ignores are never part of a change.
+runs both can't satisfy both with one. And a helper in such a file isn't known, so `t("Save")` in a changed view is a finding
+only without `--base`. Files that git ignores are never part of a change.
 
 On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
 right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
@@ -246,21 +263,22 @@ These it doesn't see, and doesn't count:
   behind a link to a directory, or named by `include!`;
 - text given to another builder of Rune's that `--config` doesn't name (`text_static`, `text_fmt`, `rich`, `.label_static()`, `.description_static()`) or
   of another crate (`Cell::text("OK")`);
-- a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`.
+- a builder that isn't called with its text there: `.map(text)`, `El::label(row(), "Save")`;
+- text given to a helper that doesn't return an element itself (`-> Option<El>`), or to a method of the app called on an
+  element: `row().badge("New")`.
 
-On mek's `app` crate (mek at `888e6b4`, 38 files, 15,865 lines) it finds 99 untranslated texts among 118 literals from
-173 calls of text builders; 16 literals have no letter, 3 are given to code it doesn't follow (a closure, and two
-`.join()` separators), 114 arguments aren't read, 47 of those in part, and 1 macro definition isn't read. mek doesn't use
-`rune-i18n`, so it has no keys. Of 50 findings taken evenly (every 99/50th), 49 are text of the interface; 1 is arguably
-wrong: the label of a demo search result that is a change's title (`surfaces/search.rs:126`), content rather than
-interface text. That is 2 %. A run takes 0.27 to 0.34 s over five runs: a release build on a 4-vCPU Intel Xeon at
-2.20 GHz (Linux VM), 2026-12-22, `time rune-i18n-lint app` in mek's checkout.
+On mek's `app` crate (mek at `eddb23b`, 38 files, 15,865 lines) it finds 449 untranslated texts among 551 literals from
+755 calls of text builders and helpers; 92 literals have no letter, 1 is like an identifier, 9 are given to code it doesn't
+follow, 441 arguments aren't read, 147 of those in part, and 1 macro definition isn't read. mek doesn't use `rune-i18n`, so
+it has no keys. Of 50 findings taken evenly, 44 are text of the interface; 6 are arguably wrong: the content of mek's sample
+data (an issue's text, a review comment, a change's title, a task, a line of code, an agent's name), which the app would show
+as it comes. That is 12 %. A run with all four rules takes 0.22 s, the median of 21 runs of a release build on a 4-vCPU Intel Xeon at 2.10 GHz (Linux
+VM), 2026-12-25, `time rune-i18n-lint app` in mek's checkout.
 
-The three rules after it find 2 more in mek's `app` (mek at `80cf35d`, 38 files, 15,865 lines): the zeros in front of
-seconds and cents in one template (`surfaces/queue.rs:59`) and a list joined with `", "` (`ui.rs:711`), both right. They
-miss mek's plurals by hand, each in a variable or a closure (`ui.rs:1208`, `surfaces/inbox.rs:561`,
-`surfaces/people.rs:110` and `:116`). A run with all four rules takes 0.17 to 0.23 s over five runs: a release build on a
-4-vCPU Intel Xeon at 2.10 GHz (Linux VM), 2026-12-25, the same command.
+The three rules after it find 3 more there: the zeros in front of seconds and cents in one template
+(`surfaces/queue.rs:59`), a list joined with `", "` (`ui.rs:711`) and one with `"; "`, given to a helper
+(`surfaces/change.rs:133`), all right. They miss mek's plurals by hand, each in a variable or a closure (`ui.rs:1208`, `surfaces/inbox.rs:561`,
+`surfaces/people.rs:110` and `:116`).
 
 ## What it will answer
 
