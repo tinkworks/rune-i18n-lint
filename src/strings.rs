@@ -6,6 +6,7 @@ use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Tree};
 use syn::Expr;
 
 use crate::config::Words;
+use crate::lookups;
 use crate::macros::Macros;
 use crate::roles::{self, Role};
 use crate::shapes::{self, Shape};
@@ -85,6 +86,8 @@ pub(crate) struct Listing {
     pub(crate) in_tests: usize,
     /// String literals in an argument that decide which text it is. The reader leaves them out, so `literals` has none.
     pub(crate) deciding: usize,
+    /// Arguments that are nothing but lookups in the app's own catalog, each with its key in sight. `not_read` has none.
+    pub(crate) from_catalog: usize,
 }
 
 /// Every string literal given to one of the text builders `words` in `tree`, and every argument of one that isn't a literal.
@@ -93,6 +96,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut not_read = BTreeMap::new();
     let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
+    let mut from_catalog = BTreeSet::new();
     let mut listing = Listing::default();
     let macros = Macros::of(tree);
     for chain in &tree.chains {
@@ -105,7 +109,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros, &words.lookups));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());
@@ -135,6 +139,10 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
                     };
                     literals.entry(key(&s.place)).or_insert(literal);
                 }
+                if parsed.as_ref().is_some_and(|e| lookups::gives(e, &words.lookups)) {
+                    from_catalog.insert(key(&arg.place));
+                    continue;
+                }
                 let why = match (&arg.kind, arg.strings.is_empty()) {
                     (ArgKind::Text(_), _) => continue,
                     (ArgKind::Name(_), true) => Why::Name,
@@ -148,6 +156,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     listing.literals = literals.into_values().collect();
     listing.by_hand = by_hand.into_values().collect();
     listing.deciding = deciding.len();
+    listing.from_catalog = from_catalog.len();
     listing.not_read = not_read.into_values().collect();
     listing
 }
@@ -319,7 +328,7 @@ mod tests {
 
     #[test]
     fn the_names_of_a_config_replace_runes() {
-        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()] };
+        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()], ..Words::default() };
         let text = concat!(
             "use rune::{El, headline, text};\nfn v(b: B) -> El {\n",
             "headline(\"H\", \"id\").caption(\"C\").label(\"L\").child(text(\"T\")).child(Badge::new(\"id\").caption(\"B\")) }",

@@ -1,0 +1,5 @@
+# The lookup of the catalog in `own_catalog`.
+[[lookups]]
+method = "text"
+key = 0
+from = "k::*"

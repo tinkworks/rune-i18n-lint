@@ -251,6 +251,33 @@ fn a_config_names_the_text_builders() {
     assert_eq!(run(&["tests/fixtures/renamed_passes"]).status.code(), Some(2));
 }
 
+/// The catalog isn't `rune-i18n`'s: only the config says that `c.text(k::ADD_TODO)` is a lookup in it.
+#[test]
+fn a_config_names_the_lookups_of_an_own_catalog() {
+    let root = "tests/fixtures/own_catalog";
+    let config = ["--config", "tests/fixtures/own_catalog.toml"];
+    let line = "from a catalog: 3 arguments, by the lookups that --config names\n";
+
+    let out = run(&[root, config[0], config[1]]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()), "{}", stderr(&out));
+    let why = stderr(&out);
+    assert!(why.contains(line) && why.contains("code that isn't followed, 0 arguments (0 of them in part)"), "{why}");
+    let out = run(&[root, "--not-read", config[0], config[1]]);
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), String::new()), "{}", stderr(&out));
+    assert!(stderr(&out).contains(line) && stderr(&out).contains("; 0 arguments not read"), "{}", stderr(&out));
+
+    let out = run(&[root, "--not-read"]);
+    let at = "tests/fixtures/own_catalog/src/lib.rs";
+    let expected = [
+        format!("{at}:17:21: text: c.text(k::ADD_TODO): no string literal in it\n"),
+        format!("{at}:18:21: text: c.text(k::CLEAR_DONE): no string literal in it\n"),
+        format!("{at}:18:50: label: c.text(k::CLEAR_DONE): no string literal in it\n"),
+    ];
+    assert_eq!((out.status.code(), stdout(&out)), (Some(0), expected.concat()));
+    let why = stderr(&out);
+    assert!(why.contains("; 3 arguments not read") && !why.contains("from a catalog"), "{why}");
+}
+
 #[test]
 fn a_config_that_is_wrong_is_no_answer() {
     let dir = empty_dir("bad-config");
