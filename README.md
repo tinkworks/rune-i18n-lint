@@ -11,7 +11,7 @@ rune-i18n-lint app              # check every .rs file under app/
 rune-i18n-lint app --strings    # list the string literals given to text builders under app/
 rune-i18n-lint app --not-read   # list what isn't read: arguments that aren't only literals, literals given to other code
 rune-i18n-lint app --base main  # only what the change since main adds
-rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's
+rune-i18n-lint app --config i18n-lint.toml  # text builders with other names than Rune's, lookups of the app's own catalog
 ```
 
 A finding is one line: `src/ui.rs:14:16: untranslated-text: "Save" given to .label() is written in the code, not taken
@@ -32,12 +32,14 @@ What `untranslated-text` passes over, each counted in the summary:
 - a catalog key: the name given to `rune-i18n`'s `Key::named(KEYS, "inbox.title")` or `PluralKey::named(PLURALS, "items")`,
   wherever that call stands in the argument, except inside a macro it doesn't read (see below). It is known by that
   call, not by how the literal looks. A literal given to a `macro_rules!` macro of the app that does nothing with it but
-  give it to one of these is a key too: `t!("inbox.title")`;
+  give it to one of these is a key too: `t!("inbox.title")`. So is one given to a lookup that `--config` names;
 - a literal that decides which text, and isn't it: a `match` pattern, a condition, a comparison. One inside code it doesn't
   follow (`t(if s.k == "a" { … })`) isn't counted;
 - a literal like an identifier: one word with `_`, `::` or `://` in it, or a lower-case letter followed by a capital
   (`user_id`, `https://example.com`, `iPhone`), and no letter outside ASCII;
 - a literal without a letter: `"→"`, `"{} · {}"`. In the template of `format!` or `format_args!`, a `{name}` isn't text;
+- a literal made only of hex colors, `#` and 3, 4, 6 or 8 hex digits, separated by commas and spaces: `"#fff"`,
+  `"#AABBCC, #112233"`. It is counted with those without a letter;
 - a literal given to code it doesn't follow: a function or method of the app (`t("Save")`, `names.get("save")`), a
   macro other than `format!`, `format_args!`, `concat!` and one that names a message (`tr!("save")`), a closure.
   `--not-read` lists each with what it was given to;
@@ -142,7 +144,9 @@ A change that touches no `.rs` file and no catalog under the root adds nothing: 
 `.rs` file is exit code 2.
 
 What it can get wrong, because it doesn't read the rest of the app: a function of the app named `text`, in a file the
-change doesn't touch, is taken for Rune's, and so is a method `.label(id, title)` of the app's own in such a file. Files that git ignores are never part of a change.
+change doesn't touch, is taken for Rune's, and so is a method `.label(id, title)` of the app's own in such a file. A comment
+that silences the finding on such an id silences nothing in a run over the whole app, which reports the comment: an app that
+runs both can't satisfy both with one. Files that git ignores are never part of a change.
 
 On mek's repository (`80cf35d`, 657 files), which has no catalog, a change that touches no `.rs` file under `app` is answered in 9 ms, or 16 ms
 right after a checkout, when git reads each `.rs` and `.json` file again; a change of one view (`38ffffb`) in 77 ms, or 93 ms. Each is
@@ -161,6 +165,30 @@ methods = ["label", "caption"]
 A list replaces Rune's; one that is left out stays Rune's. Of a name that isn't Rune's, only the first argument is text. A
 name the file doesn't know, or a file that names no builder, is exit code 2. No file is looked for: only `--config` reads
 one. With `--base`, both sides are read with the file as it is now.
+
+An app with a catalog that isn't `rune-i18n`'s names its lookups in the same file:
+
+```toml
+lookups = [
+  # c.text(k::ADD_TODO): the first argument is the key, a name in `k`.
+  { method = "text", key = 0, from = "k::*" },
+  # Catalog::text(c, ADD_TODO), known by the end of its path.
+  { function = "Catalog::text", key = 1 },
+]
+```
+
+`key` is the number of the argument that is the key, from 0, which is also the default; what a method is called on isn't
+counted. An argument of a text builder that is such a call with its key in sight, or one in each branch of an `if` or a
+`match`, isn't "not read": the summary counts it as `from a catalog`. These are keys in sight:
+
+- a path, such as `k::ADD_TODO` or `ADD_TODO`. A name alone that begins with a lower-case letter is a variable, so its
+  argument stays not read;
+- a string literal, which `untranslated-text` passes over as a key, wherever the lookup stands in the argument;
+- with `from`, only a path as the code writes it that has one name after that one: `k::*` is `k::ADD_TODO` and
+  `crate::k::ADD_TODO`, not `k::todo::ADD`, an imported `ADD_TODO` or a literal.
+
+A method is known by its name alone, whatever it is called on. The three rules on catalogs read only `rune-i18n`'s, so they say
+nothing about these keys.
 
 ### What it doesn't see
 

@@ -6,6 +6,7 @@ use rune_a11y_lint::{Arg, ArgKind, Chain, Kind, Place, Returns, Start, Text, Tre
 use syn::Expr;
 
 use crate::config::Words;
+use crate::lookups;
 use crate::macros::Macros;
 use crate::methods::OwnMethods;
 use crate::roles::{self, Role};
@@ -86,6 +87,8 @@ pub(crate) struct Listing {
     pub(crate) in_tests: usize,
     /// String literals in an argument that decide which text it is. The reader leaves them out, so `literals` has none.
     pub(crate) deciding: usize,
+    /// Arguments that are nothing but lookups in the app's own catalog, each with its key in sight. `not_read` has none.
+    pub(crate) from_catalog: usize,
 }
 
 /// Every string literal given to one of the text builders `words` in `tree`, and every argument of one that isn't a literal.
@@ -94,6 +97,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     let mut not_read = BTreeMap::new();
     let mut by_hand = BTreeMap::new();
     let mut deciding = BTreeSet::new();
+    let mut from_catalog = BTreeSet::new();
     let mut listing = Listing::default();
     let macros = Macros::of(tree);
     let own = OwnMethods::of(tree, words);
@@ -109,7 +113,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
                 continue;
             }
             for (_, arg) in own.iter().flat_map(|text| all.iter().enumerate().filter(|(at, _)| !text.contains(at))) {
-                for l in not_shown(tree, &macros, builder, arg) {
+                for l in not_shown(tree, &macros, words, builder, arg) {
                     literals.entry(key(&l.place)).or_insert(l);
                 }
             }
@@ -120,7 +124,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
             for arg in args {
                 let source = tree.text(&arg.place);
                 let parsed: Option<Expr> = if let ArgKind::Text(_) = arg.kind { None } else { syn::parse_str(source).ok() };
-                let found = parsed.as_ref().map(|e| roles::of(e, &macros));
+                let found = parsed.as_ref().map(|e| roles::of(e, &macros, &words.lookups));
                 for shape in parsed.iter().flat_map(shapes::of) {
                     let (line, column) = position(&arg.place, source, shape.at);
                     let written = on_one_line(source.get(shape.source.clone()).unwrap_or_default());
@@ -132,6 +136,10 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
                 }
                 for s in &arg.strings {
                     literals.entry(key(&s.place)).or_insert(literal(builder, method, s, role(arg, found.as_deref(), s)));
+                }
+                if parsed.as_ref().is_some_and(|e| lookups::gives(e, &words.lookups)) {
+                    from_catalog.insert(key(&arg.place));
+                    continue;
                 }
                 let why = match (&arg.kind, arg.strings.is_empty()) {
                     (ArgKind::Text(_), _) => continue,
@@ -146,6 +154,7 @@ pub(crate) fn list(tree: &Tree, words: &Words) -> Listing {
     listing.literals = literals.into_values().collect();
     listing.by_hand = by_hand.into_values().collect();
     listing.deciding = deciding.len();
+    listing.from_catalog = from_catalog.len();
     listing.not_read = not_read.into_values().collect();
     listing
 }
@@ -169,9 +178,9 @@ fn literal(builder: &str, method: bool, s: &Text, role: Role) -> Literal {
 
 /// The literals in `arg`, given to a parameter of the app's own method `.name()` that isn't seen to reach a text builder. What
 /// would be text isn't followed; a key stays one.
-fn not_shown<'t>(tree: &Tree, macros: &Macros, name: &'t str, arg: &'t Arg) -> impl Iterator<Item = Literal> + use<'t> {
+fn not_shown<'t>(tree: &Tree, macros: &Macros, words: &Words, name: &'t str, arg: &'t Arg) -> impl Iterator<Item = Literal> + use<'t> {
     let parsed: Option<Expr> = if arg.strings.is_empty() { None } else { syn::parse_str(tree.text(&arg.place)).ok() };
-    let found = parsed.as_ref().map(|e| roles::of(e, macros));
+    let found = parsed.as_ref().map(|e| roles::of(e, macros, &words.lookups));
     arg.strings.iter().map(move |s| {
         let role = match role(arg, found.as_deref(), s) {
             Role::Text { .. } => Role::not_followed(format!("given to the app's own `.{name}()`, not seen to reach a text builder there")),
@@ -402,6 +411,13 @@ mod tests {
             "impl Form { fn label(&mut self, id: &str, title: String) {} }\nfn v(f: &mut Form) { f.label(ID, tr!(\"dark\")); }",
         ));
         assert_eq!(l.literals.iter().map(|l| &l.role).collect::<Vec<_>>(), [&Role::Key]);
+        // And one given to a lookup of the app's own catalog.
+        let lookup = lookups::Lookup { call: lookups::Call::Method("msg".into()), key: 0, from: None };
+        let words = Words { lookups: vec![lookup], ..Words::default() };
+        let source = "impl Form { fn label(&mut self, id: &str, title: String) {} }\nfn v(f: &mut Form) { f.label(ID, c.msg(\"dark\")); }";
+        let tree = read_files(vec![(PathBuf::from("src/lib.rs"), source.to_string())], &Names::default()).expect("it parses");
+        let l = list(&tree, &words);
+        assert_eq!(l.literals.iter().map(|l| &l.role).collect::<Vec<_>>(), [&Role::Key]);
     }
 
     /// A helper that is named as a builder is one all the same: what it is given isn't followed yet (#19).
@@ -424,7 +440,7 @@ mod tests {
 
     #[test]
     fn the_names_of_a_config_replace_runes() {
-        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()] };
+        let words = Words { builders: vec!["headline".into()], methods: vec!["caption".into()], ..Words::default() };
         let text = concat!(
             "use rune::{El, headline, text};\nfn v(b: B) -> El {\n",
             "headline(\"H\", \"id\").caption(\"C\").label(\"L\").child(text(\"T\")).child(Badge::new(\"id\").caption(\"B\")) }",
