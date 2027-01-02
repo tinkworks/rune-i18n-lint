@@ -23,8 +23,8 @@ cargo fmt --check && cargo lint && cargo t
 ```
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
-shellcheck and typos, and on a pull request nagz: clippy's lints on what the change adds. nagz is advisory:
-its warnings never fail the job, and clippy decides. `ci` is the one check to require. `ci/tools.txt` and
+shellcheck and typos, and on a pull request nagz: clippy's lints on what the change adds. A finding
+fails the job. `ci` is the one check to require. `ci/tools.txt` and
 `ci/tools.sha256` pin repo-rules, lock-rules, nagz and release-plan, released binaries that
 `scripts/pinned-binary.sh` downloads and checks; they are copied from the template, so a bump is made there
 and copied out, never here.
