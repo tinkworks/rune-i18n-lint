@@ -44,6 +44,14 @@ format_push_string = "allow"
 [package.metadata.cargo-shear]
 ignored-paths = ["tests/fixtures/**/*.rs"]
 
+# nagz has most lints in preview. It exits 4 when a lint named above is at deny (`-D warnings`
+# puts it there) and went unchecked, so turn them all on.
+[package.metadata.nagz]
+preview = ["all"]
+# The tests' fixtures: source that the tests read as text, some of it wrong on purpose. No target, `mod` or
+# `#[path]` loads it, so cargo and rustc never compile it. A file there that a crate does load is still linted.
+skip = ["tests/fixtures"]
+
 [profile.dev]
 debug = "line-tables-only"
 
